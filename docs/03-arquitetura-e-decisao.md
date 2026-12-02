@@ -69,7 +69,7 @@ OaksLab/
 | **F1 — Núcleo + tela** | instância, ponte, estado ao vivo, painel com nível/ouro/hunt/XP por hora | o painel espelha o jogo em tempo real |
 | **F2 — Ações básicas** ✅ | trocar hunt, ativo, `auto.set`, estoque, bônus diários | regras de estoque e bônus rodando sozinhas |
 | **F3 — Simulador + modos XP/Gold/Hunt** ✅ | avaliador de tipo/nível, ranking de hunts, medição real | o bot escolhe e troca de hunt sozinho |
-| **F4 — Captura** | Pokedex, Shiny, Stats (`ball.throw`, Auto Coleção) | captura alvos e guarda/vende conforme regras |
+| **F4 — Captura** (em andamento: arremesso pronto) | Pokedex, Shiny, Stats (`ball.throw`, Auto Coleção) | captura alvos e guarda/vende conforme regras |
 | **F5 — Sniper** | monitor + compra na liberação, em Coins | compra dentro do teto, com travas |
 | **F6 — 4 instâncias** | supervisor, reconexão, economia de RAM | 4 contas rodando estáveis por 24 h |
 

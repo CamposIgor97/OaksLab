@@ -1,4 +1,4 @@
-"""Configuração de uma conta: Modo · Estoque · Automações do jogo · Bônus.
+"""Configuração de uma conta: Modo · Estoque · Captura · Automações do jogo · Bônus.
 
 Edita uma cópia da configuração; só vale quando o usuário clica em Salvar.
 """
@@ -6,8 +6,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox,
-    QPushButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
+    QLabel, QMessageBox, QPushButton, QRadioButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from core.config import InstanceConfig, StockRule
@@ -214,34 +214,77 @@ class InstanceSettingsDialog(QDialog):
             lay.addWidget(_note("As quantidades aparecem quando a conta estiver online."))
         return w
 
-    # ------------------------------------------------------------------ Automações
+    # ------------------------------------------------------------------ Captura
     def _capture_tab(self) -> QWidget:
         capture = self.cfg.capture
         w = QWidget()
         lay = QVBoxLayout(w)
-        self.capture_on = QCheckBox("Capturar automaticamente todo Pokémon selvagem derrotado")
+        self.capture_on = QCheckBox("Arremessar bolas nos corpos dos selvagens derrotados")
         self.capture_on.setObjectName("bigCheck")
         self.capture_on.setChecked(capture.enabled)
         lay.addWidget(self.capture_on)
         lay.addWidget(_note(
-            "O bot tenta uma bola por corpo, como o jogo permite. Só usa bolas já disponíveis na mochila; "
-            "não compra bolas automaticamente. Configure a reposição na aba Estoque se quiser."
+            "Uma bola por corpo, como o jogo permite (errou, o corpo some). Só usa bolas que já estão "
+            "na mochila; para repor, crie uma regra na aba Estoque."
         ))
-        lay.addWidget(QLabel("Bolas permitidas, na ordem de preferência (marca as bolas que o bot pode usar):"))
+
+        targets = QGroupBox("Em quais corpos")
+        tl = QVBoxLayout(targets)
+        self.capture_missing = QRadioButton("Só as espécies que faltam na Pokédex: até ter")
+        self.capture_all = QRadioButton("Todo pokemon que derrotar na hunt (também serve para caçar shiny)")
+        group = QButtonGroup(targets)
+        group.addButton(self.capture_missing)
+        group.addButton(self.capture_all)
+        (self.capture_all if capture.targets == "all" else self.capture_missing).setChecked(True)
+        self.capture_until = _spin(capture.until_count, 999, " captura(s)")
+        self.capture_until.setMinimum(1)
+        row = QHBoxLayout()
+        row.addWidget(self.capture_missing)
+        row.addWidget(self.capture_until)
+        row.addStretch(1)
+        tl.addLayout(row)
+        tl.addWidget(_note("No modo Hunt vale o maior entre este número e as capturas para concluir a hunt."))
+        tl.addWidget(self.capture_all)
+        tl.addWidget(_note(
+            "O shiny é sorteado em cada arremesso (1 em 24.000), antes de saber se a bola pega; não dá para "
+            "ver um shiny antes. Caçar shiny é arremessar em todo corpo: numa hunt rápida são ~1.000 bolas por hora."
+        ))
+        self.capture_missing.toggled.connect(self.capture_until.setEnabled)
+        self.capture_until.setEnabled(capture.targets != "all")
+        lay.addWidget(targets)
+
+        balls_box = QGroupBox("Bolas")
+        bl = QVBoxLayout(balls_box)
         self.capture_ball_checks: dict[int, QCheckBox] = {}
         balls = [entry for entry in self.shop if entry.category == "ball"]
         if not balls:
-            lay.addWidget(_note("O catálogo de bolas aparece quando a conta estiver online."))
+            bl.addWidget(_note("O catálogo de bolas aparece quando a conta estiver online."))
         for entry in balls:
             cb = QCheckBox(f"{entry.name} · {num(entry.price)} ouro na loja")
             cb.setChecked(entry.id in capture.ball_ids)
             self.capture_ball_checks[entry.id] = cb
-            lay.addWidget(cb)
-        lay.addWidget(_note("Se mais de uma estiver marcada, o bot usa a primeira disponível na ordem acima."))
+            bl.addWidget(cb)
+        prefer_row = QHBoxLayout()
+        prefer_row.addWidget(QLabel("Com mais de uma marcada, usar primeiro:"))
+        self.capture_prefer = QComboBox()
+        self.capture_prefer.addItem("a mais forte (mais chance por corpo)", "strong")
+        self.capture_prefer.addItem("a mais barata", "cheap")
+        self.capture_prefer.setCurrentIndex(0 if capture.prefer == "strong" else 1)
+        prefer_row.addWidget(self.capture_prefer)
+        prefer_row.addStretch(1)
+        bl.addLayout(prefer_row)
+        bl.addWidget(_note(
+            "Chance num corpo (espécie do meio da cadeia): Poke 0,30% · Great 0,59% · Super 0,88% · Ultra 1,17%. "
+            "Se a preferida acabar, usa a próxima marcada."
+        ))
+        lay.addWidget(balls_box)
         lay.addStretch(1)
-        self.capture_on.toggled.connect(lambda on: [cb.setEnabled(on) for cb in self.capture_ball_checks.values()])
-        for cb in self.capture_ball_checks.values():
-            cb.setEnabled(capture.enabled)
+
+        def _toggle(on: bool) -> None:
+            for widget in (targets, balls_box):
+                widget.setEnabled(on)
+        self.capture_on.toggled.connect(_toggle)
+        _toggle(capture.enabled)
         return w
 
     # ------------------------------------------------------------------ Automações
@@ -395,7 +438,11 @@ class InstanceSettingsDialog(QDialog):
         c.stock.rules = [r for r in (row.rule() for row in self.stock_rows) if r is not None]
 
         c.capture.enabled = self.capture_on.isChecked()
-        c.capture.ball_ids = [i for i, cb in self.capture_ball_checks.items() if cb.isChecked()]
+        c.capture.targets = "all" if self.capture_all.isChecked() else "missing"
+        c.capture.until_count = self.capture_until.value()
+        c.capture.prefer = self.capture_prefer.currentData()
+        if self.capture_ball_checks:   # offline o catálogo não aparece: mantém as bolas escolhidas
+            c.capture.ball_ids = [i for i, cb in self.capture_ball_checks.items() if cb.isChecked()]
 
         a = c.automation
         a.manage = self.auto_manage.isChecked()

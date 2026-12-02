@@ -2,7 +2,7 @@
 
 App de desktop que roda bots para o pokeidle.io — até 4 contas, cada uma com o seu modo. Documentação do jogo, da especificação e da arquitetura em [docs/](docs/README.md).
 
-**Estado atual: fase 3 concluída** — o app abre a conta num Chrome próprio, mostra o jogo ao vivo no painel e cuida sozinho de **estoque**, **automações do jogo** e **bônus diários** (Passe, Prey grátis, Chocadeira). Desde a fase 3 ele também **escolhe e troca de hunt e de pokemon ativo sozinho** nos modos **Farm XP**, **Farm Ouro** e **Hunt**, com um simulador de combate conferido com batalhas reais. Próxima: fase 4 (captura).
+**Estado atual: fase 3 concluída** — o app abre a conta num Chrome próprio, mostra o jogo ao vivo no painel e cuida sozinho de **estoque**, **automações do jogo** e **bônus diários** (Passe, Prey grátis, Chocadeira). Desde a fase 3 ele também **escolhe e troca de hunt e de pokemon ativo sozinho** nos modos **Farm XP**, **Farm Ouro** e **Hunt**, com um simulador de combate conferido com batalhas reais. A fase 4 começou: o bot já **arremessa bolas** sozinho (só nas espécies que faltam, ou em todo pokemon derrotado).
 
 ## Como rodar
 
@@ -31,9 +31,20 @@ Instalações anteriores reutilizam automaticamente os perfis em `%LOCALAPPDATA%
 
 O app tem duas abas: **Deck**, com quatro telas em grade 2×2 e controles individuais de abrir/fechar na barra lateral, e **Bot**, com o painel de controle. Abra cada conta pelo botão ao lado do nome. No Deck, use **Maximizar** no painel de uma conta e **Grade 2x2** para voltar; a tela ampliada usa zoom de 175% e a grade usa 100%. Minimizar a janela não para as contas; só **Fechar** o app encerra o runtime. Configuração, estado, ações, captura e tarefas são independentes por conta; o runtime e a janela do app são compartilhados.
 
-## Captura automática
+## Fase 4 (começo) — captura
 
-Em **Configurar → Captura**, ative a opção por conta e marque as bolas que o bot pode usar. A cada corpo de selvagem derrotado, ele tenta uma única bola, na ordem selecionada, usando apenas o inventário atual. Ele não compra bolas; para repor, configure uma regra na aba **Estoque**. A captura vem desligada por padrão.
+Em **Configurar → Captura**, ligue a captura da conta e escolha em quais corpos o bot arremessa:
+
+| Opção | O que o bot faz |
+| --- | --- |
+| **Só as espécies que faltam na Pokédex** (padrão) | Arremessa só em espécies com menos de N capturas (padrão 1). Assim que captura, para de gastar bola nela. No modo Hunt vale o maior entre N e as "capturas para concluir" da hunt. |
+| **Todo pokemon que derrotar na hunt** | Arremessa em todo corpo, de qualquer espécie. É assim que se caça shiny: o jogo sorteia o shiny em cada arremesso (1 em 24.000), então não dá para ver um shiny antes. |
+
+- **Uma bola por corpo**, como o jogo permite (errou, o corpo some). Se o jogo não responder ao arremesso, tenta mais uma vez enquanto o corpo existir (30 s).
+- **Bolas:** marque as que o bot pode usar e escolha se usa primeiro a mais forte (mais chance por corpo) ou a mais barata. Só usa o que já está na mochila; para repor, crie uma regra na aba **Estoque**.
+- Não arremessa no Safari, no Boss, no encontro místico nem na Casa, e fica parado se a automação VIP do jogo ("bola até capturar") estiver ligada, para não arremessar duas vezes.
+- A linha de tarefas no cartão mostra quantas bolas e capturas foram feitas na sessão.
+- A captura vem desligada por padrão.
 
 ## Fase 3 — modos de objetivo
 
@@ -50,7 +61,7 @@ Em **Configurar → Modo** você escolhe o objetivo da conta:
 - **Estimado + medido:** o simulador usa as fórmulas do jogo (dano, efetividade ampliada da hunt, selvagem ×1,8, HP ×5, recarga dos golpes, Dia Sazonal). Depois de ~10 min numa hunt vale o número medido de verdade (salvo em `data/measure/`). De hora em hora ele mede a 2ª melhor por alguns minutos.
 - **Trocas seguras:** só troca de hunt fora de luta, com 12 s entre trocas de área e 4 s entre trocas de ativo; fica no mínimo 10 min numa hunt que escolheu e só troca se a outra render 10% a mais (ajustável). No Centro espera a volta automática. Nunca usa "desistir do combate". Não mexe em nada durante Safari, Boss, Místico ou Casa.
 - A tabela da aba **Modo** mostra, para o time atual, as hunts com melhor pokemon, abates/h, XP/h, ouro/h, poções/h, ouro líquido/h, se o número é estimado ou medido e se a hunt é segura.
-- No modo Hunt a captura ainda é a do próprio jogo ("bola até capturar", só com VIP) ou a sua; o arremesso de bolas pelo bot é da fase 4.
+- No modo Hunt, ligue a **Captura** para o bot arremessar nas espécies da hunt; a hunt conclui quando todas tiverem as capturas pedidas.
 
 ## Fase 2 — o que o bot faz sozinho
 

@@ -56,9 +56,16 @@ class BonusConfig(BaseModel):
 
 
 class CaptureConfig(BaseModel):
+    """Captura (fase 4): uma bola por corpo de selvagem (bot/capture.py)."""
     enabled: bool = False
-    # Ordem de preferência; só usa bolas que já estão no inventário.
+    # missing = só espécies com menos de `until_count` capturas na Pokédex
+    # all = todo corpo (o shiny é sorteado no arremesso: caçar shiny é arremessar em tudo)
+    targets: Literal["missing", "all"] = "missing"
+    until_count: int = Field(1, ge=1, le=999)
+    # Bolas permitidas; só usa as que já estão no inventário.
     ball_ids: list[int] = Field(default_factory=lambda: [1])
+    # Com mais de uma permitida: strong = a de maior catchRate primeiro, cheap = a mais barata
+    prefer: Literal["strong", "cheap"] = "strong"
 
 
 class ModeConfig(BaseModel):

@@ -1,0 +1,220 @@
+"""Captura (fase 4): uma bola em cada corpo de selvagem que vale a pena.
+
+Protocolo confirmado na gravação de 02/12/2026:
+- `spawn {slot, speciesId, nome, level}` diz qual espécie está em cada slot da onda.
+- `morte {quem: "selvagem", slot, nome}` deixa um corpo no campo por 30 s.
+- `ball.throw {ballId, slot}` → `bola {slot, sucesso, chance, shiny}` e logo depois
+  `capturado {pokemon}` ou `fugiu` (esses dois sem slot). Um arremesso por corpo: errou, o corpo some.
+- Arremessos com menos de ~1,2 s entre si são ignorados pelo servidor sem resposta.
+- O shiny é sorteado no arremesso (1 em 24.000), antes de saber se a bola fecha. Não existe
+  corpo shiny para escolher: caçar shiny é arremessar em todo corpo.
+
+Alvos:
+- "missing": só espécies com menos de `until_count` capturas na Pokédex (no modo Hunt vale
+  também o "capturas para concluir" da hunt, para a hunt poder terminar).
+- "all": todo corpo (caça shiny / IV).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+from bot.tasks import Ctx, Task
+from core.config import CaptureConfig, InstanceConfig
+from core.state import GameState
+
+CORPSE_S = 27.0        # o corpo dura 30 s no jogo; folga para o tique de 3 s
+RESULT_WAIT_S = 5.0    # sem `bola` nesse tempo, o arremesso foi ignorado
+MAX_ATTEMPTS = 2       # arremessos por corpo quando o servidor não responde
+CAUGHT_HOLD_S = 6.0    # depois de `capturado`, espera a Pokédex atualizar antes de decidir de novo
+
+
+def capture_ball(config: CaptureConfig, inventory: dict[int, int], catalog: list[dict] | None = None) -> int | None:
+    """A bola permitida que está na mochila: a mais forte ou a mais barata primeiro.
+
+    A força vem do `catchRate` do `catalogoBolas` do jogo (Poke 1, Great 2, Super 3, Ultra 4, Beast 8);
+    sem catálogo, o id segue a mesma ordem.
+    """
+    rate = {int(b["id"]): float(b.get("catchRate") or 0) for b in catalog or [] if b.get("id") is not None}
+    owned = [int(i) for i in config.ball_ids if inventory.get(int(i), 0) > 0]
+    if not owned:
+        return None
+    strength = lambda i: (rate.get(i, float(i)), i)  # noqa: E731
+    return max(owned, key=strength) if config.prefer == "strong" else min(owned, key=strength)
+
+
+def dex_count(state: GameState, species_id: int) -> int:
+    entry = (state.eu.get("pokedex") or {}).get(str(species_id)) or {}
+    try:
+        return int(entry.get("c") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def species_by_name(state: GameState, name: str | None) -> int | None:
+    """Plano B quando o `spawn` do slot não foi visto: a espécie da hunt atual com esse nome."""
+    if not name:
+        return None
+    hunts = [state.hunt(state.hunt_slug)] + list(state.hunts)
+    for h in hunts:
+        for e in (h or {}).get("especies") or []:
+            if (e.get("nome") or "").lower() == name.lower() and e.get("pokeId") is not None:
+                return int(e["pokeId"])
+    return None
+
+
+def game_auto_ball(state: GameState) -> bool:
+    """A automação VIP do jogo (bola até capturar / sem parar) já arremessa sozinha."""
+    auto = state.automation
+    return bool(auto.get("autoBallAteCapturar") or auto.get("autoBallSemParar"))
+
+
+@dataclass
+class Corpse:
+    slot: int
+    species_id: int | None
+    name: str
+    expires: float | None = None     # preenchido no primeiro tique depois da morte
+    thrown_at: float | None = None
+    attempts: int = 0
+
+
+class CaptureTask(Task):
+    key = "capture"
+    label = "Captura"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.slot_species: dict[int, int] = {}
+        self.corpses: dict[int, Corpse] = {}
+        self._caught_hold: dict[int, float | None] = {}   # espécie → até quando esperar a Pokédex
+        self._last_slot: int | None = None
+        self.throws = 0
+        self.caught = 0
+        self.skipped = 0
+
+    def enabled(self, cfg: InstanceConfig) -> bool:
+        return cfg.capture.enabled
+
+    def disabled_text(self, cfg: InstanceConfig) -> str:
+        return "desligada"
+
+    # ---- eventos de batalha ----
+    def on_events(self, events: list[dict], ctx_log: Callable[[str], None]) -> None:
+        for e in events or []:
+            k = e.get("k")
+            if k in ("hunt", "centro"):
+                # outra hunt ou o Centro: os corpos e slots da onda anterior somem
+                self.slot_species.clear()
+                self.corpses.clear()
+            elif k == "spawn":
+                slot = _int(e.get("slot"))
+                sp = _int(e.get("speciesId"))
+                if slot is not None and sp is not None:
+                    self.slot_species[slot] = sp
+            elif k == "morte" and e.get("quem") == "selvagem":
+                slot = _int(e.get("slot"))
+                if slot is not None:
+                    self.corpses[slot] = Corpse(slot, self.slot_species.get(slot), str(e.get("nome") or ""))
+            elif k == "bola":
+                slot = _int(e.get("slot"))
+                if slot is not None and self.corpses.pop(slot, None) is not None:
+                    self.ok()
+            elif k == "capturado":
+                p = e.get("pokemon") or {}
+                sp = _int(p.get("speciesId"))
+                self.caught += 1
+                if sp is not None:
+                    self._caught_hold[sp] = None
+
+    def on_error(self, chave: str, texto: str, now: float) -> None:
+        # o jogo recusou o arremesso (corpo sumiu, sem bola…): larga esse corpo e espera pouco
+        if self._last_slot is not None:
+            self.corpses.pop(self._last_slot, None)
+        self.failures += 1
+        self.retry_at = now + min(60.0, 5.0 * 2 ** (self.failures - 1))
+        self.status = f"o jogo recusou: {texto or chave}"
+
+    # ---- decisão ----
+    def wanted(self, ctx: Ctx, species_id: int | None) -> bool:
+        cfg = ctx.cfg.capture
+        if cfg.targets == "all":
+            return True
+        if species_id is None:
+            return False
+        hold = self._caught_hold.get(species_id)
+        if hold is not None and hold > ctx.now:
+            return False
+        need = max(1, int(cfg.until_count or 1))
+        mode = ctx.cfg.mode
+        if mode.mode == "hunt":
+            hunt = ctx.state.hunt(ctx.state.hunt_slug) or {}
+            if any(_int(e.get("pokeId")) == species_id for e in hunt.get("especies") or []):
+                need = max(need, int(mode.captures_to_finish or 1))
+        return dex_count(ctx.state, species_id) < need
+
+    async def run(self, ctx: Ctx) -> None:
+        now = ctx.now
+        for sp, until in list(self._caught_hold.items()):
+            if until is None:
+                self._caught_hold[sp] = now + CAUGHT_HOLD_S
+            elif until <= now:
+                self._caught_hold.pop(sp, None)
+        for c in list(self.corpses.values()):
+            if c.expires is None:
+                c.expires = now + CORPSE_S
+            if c.species_id is None:
+                c.species_id = species_by_name(ctx.state, c.name)
+            if c.expires <= now:
+                self.corpses.pop(c.slot, None)
+
+        from bot.modes import busy_elsewhere  # modes importa tasks; aqui evita o ciclo
+        busy = busy_elsewhere(ctx.state)
+        if busy:
+            self.status = f"pausada: {busy}"
+            return
+        if game_auto_ball(ctx.state):
+            self.status = "o jogo já arremessa (automação VIP ligada)"
+            return
+
+        waiting = {c.slot for c in self.corpses.values()
+                   if c.thrown_at is not None and now - c.thrown_at < RESULT_WAIT_S}
+        ready = []
+        for c in sorted(self.corpses.values(), key=lambda c: c.expires or now):
+            if c.slot in waiting:
+                continue
+            if c.attempts >= MAX_ATTEMPTS:
+                self.corpses.pop(c.slot, None)
+                continue
+            if not self.wanted(ctx, c.species_id):
+                self.corpses.pop(c.slot, None)
+                self.skipped += 1
+                continue
+            ready.append(c)
+
+        if not ready:
+            self.status = ("aguardando resultado da bola" if waiting else "aguardando corpos") + " · " + self._summary()
+            return
+        ball_id = capture_ball(ctx.cfg.capture, ctx.state.balls, ctx.state.catalogs.get("catalogoBolas"))
+        if ball_id is None:
+            self.status = "sem nenhuma das bolas marcadas na mochila"
+            return
+        c = ready[0]
+        self._last_slot = c.slot
+        if await ctx.api.throw_ball(ball_id, c.slot):
+            c.thrown_at = now
+            c.attempts += 1
+            self.throws += 1
+            self.status = f"bola {ball_id} em {c.name or ctx.state.species_name(c.species_id)} · {self._summary()}"
+
+    def _summary(self) -> str:
+        bolas = "1 bola" if self.throws == 1 else f"{self.throws} bolas"
+        capt = "1 captura" if self.caught == 1 else f"{self.caught} capturas"
+        return f"{bolas} · {capt} nesta sessão"
+
+
+def _int(v) -> int | None:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None

@@ -10,12 +10,11 @@ para serem testadas sem o jogo.
 """
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
 from typing import Callable
 
 from bot.api import GameApi
-from core.config import CaptureConfig, GameAutomationConfig, InstanceConfig, StockConfig
+from core.config import GameAutomationConfig, InstanceConfig, StockConfig
 from core.state import GameState
 from game import calendar
 from game.catalog import EGGS, MAX_PER_ORDER, ShopEntry
@@ -35,11 +34,6 @@ class Ctx:
     log: Callable[[str], None]
     ranking: list = field(default_factory=list)   # bot.planner.Choice, a melhor primeiro
     ranking_age_s: float = 0.0
-
-
-def capture_ball(config: CaptureConfig, inventory: dict[int, int]) -> int | None:
-    """Escolhe a primeira bola configurada que já existe na mochila."""
-    return next((ball_id for ball_id in config.ball_ids if inventory.get(ball_id, 0) > 0), None)
 
 
 def fmt(n: float | int | None) -> str:
@@ -88,70 +82,6 @@ class Task:
 
     def waiting_confirmation(self, now: float) -> bool:
         return self.pending_until > now
-
-
-class CaptureTask(Task):
-    key = "capture"
-    label = "Captura automática"
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.corpses: dict[int, float] = {}
-        self.pending: dict[int, float] = {}
-        self.missing_slot = False
-        self._warned_missing_slot = False
-
-    def enabled(self, cfg: InstanceConfig) -> bool:
-        return cfg.capture.enabled
-
-    def disabled_text(self, cfg: InstanceConfig) -> str:
-        return "desligada"
-
-    def on_events(self, events: list[dict], ctx_log) -> None:
-        now = time.monotonic()
-        for event in events or []:
-            kind = event.get("k")
-            slot = event.get("slot")
-            if kind == "morte" and event.get("quem") == "selvagem" and slot is None:
-                self.missing_slot = True
-                if not self._warned_missing_slot:
-                    ctx_log("Captura: abate recebido sem slot; confira o protocolo do evento de batalha")
-                    self._warned_missing_slot = True
-                continue
-            try:
-                slot = int(slot)
-            except (TypeError, ValueError):
-                continue
-            if kind == "morte" and event.get("quem") == "selvagem":
-                self.corpses[slot] = now + 30.0
-                self.missing_slot = False
-            elif kind in {"bola", "fugiu", "capturado"}:
-                self.pending.pop(slot, None)
-                self.corpses.pop(slot, None)
-
-    async def run(self, ctx: Ctx) -> None:
-        for slot, expires in list(self.corpses.items()):
-            if expires <= ctx.now:
-                self.corpses.pop(slot, None)
-                self.pending.pop(slot, None)
-        for slot, expires in list(self.pending.items()):
-            if expires <= ctx.now:
-                self.pending.pop(slot, None)
-        available_slots = [slot for slot in self.corpses if slot not in self.pending]
-        if not available_slots:
-            self.status = ("aguardando resultado da bola" if self.pending else
-                           "evento de abate sem slot" if self.missing_slot else "aguardando corpos")
-            return
-        ball_id = capture_ball(ctx.cfg.capture, ctx.state.balls)
-        if ball_id is None:
-            self.status = "sem bolas configuradas no inventário"
-            return
-        slot = available_slots[0]
-        if await ctx.api.throw_ball(ball_id, slot):
-            self.pending[slot] = ctx.now + 20.0
-            self.corpses.pop(slot, None)
-            self.status = f"arremessando bola {ball_id} no corpo {slot}"
-            ctx.log(f"Captura: arremessando bola {ball_id} no corpo {slot}")
 
 
 # =====================================================================================
@@ -558,5 +488,7 @@ class IncubatorTask(Task):
 
 def default_tasks() -> list[Task]:
     # Ordem de prioridade dentro de um tique.
-    from bot.modes import ModeTask  # importa aqui: modes usa Task e Ctx deste módulo
+    # importa aqui: capture e modes usam Task e Ctx deste módulo
+    from bot.capture import CaptureTask
+    from bot.modes import ModeTask
     return [CaptureTask(), AutomationTask(), ModeTask(), PasseTask(), PreyTask(), IncubatorTask(), StockTask()]
