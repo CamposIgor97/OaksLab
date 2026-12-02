@@ -66,3 +66,6 @@ class GameApi:
 
     async def heal(self) -> bool:
         return await self._send({"t": "centro.curar"})
+
+    async def throw_ball(self, ball_id: int, slot: int) -> bool:
+        return await self._send({"t": "ball.throw", "ballId": int(ball_id), "slot": int(slot)})

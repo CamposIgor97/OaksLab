@@ -20,12 +20,20 @@ Instalações anteriores reutilizam automaticamente os perfis em `%LOCALAPPDATA%
 
 ## Primeiro uso (uma conta)
 
-1. Clique em **Iniciar** na *Conta 1*. Abre uma janela do Chrome só desta conta (perfil próprio, separado do seu Chrome).
+1. No Deck, clique no botão de abrir (ícone de play) ao lado da *Conta 1*. Abre uma janela do Chrome só desta conta (perfil próprio, separado do seu Chrome).
 2. Faça login nessa janela. O login fica salvo no perfil da conta (em `%LOCALAPPDATA%\OaksLab\profiles`, fora do OneDrive); nas próximas vezes ela já abre logada.
-   - Se o captcha do login não passar nessa janela: clique em **Parar**, depois em **Login em janela normal**, faça login, **feche** essa janela e clique em **Iniciar**.
+   - Se o Google disser que o navegador não é seguro, use **Login** no painel Deck. O app fecha a sessão automatizada e abre o Chrome/Edge normal com o perfil daquela conta. Entre no jogo nessa janela, feche-a e clique em **Abrir** no painel da mesma conta. O Google pode bloquear navegadores controlados por automação ou embutidos em outro app.
 3. Quando o cartão ficar **online**, o painel passa a espelhar a conta.
 
 > A conta só joga em um lugar por vez. Se ela estiver aberta no seu Chrome normal, abrir no bot pausa a outra (e vice-versa). O cartão mostra **aberta em outro lugar** quando isso acontece, e o bot não retoma sozinho.
+
+## Quatro contas ao mesmo tempo
+
+O app tem duas abas: **Deck**, com quatro telas em grade 2×2 e controles individuais de abrir/fechar na barra lateral, e **Bot**, com o painel de controle. Abra cada conta pelo botão ao lado do nome. No Deck, use **Maximizar** no painel de uma conta e **Grade 2x2** para voltar; a tela ampliada usa zoom de 175% e a grade usa 100%. Minimizar a janela não para as contas; só **Fechar** o app encerra o runtime. Configuração, estado, ações, captura e tarefas são independentes por conta; o runtime e a janela do app são compartilhados.
+
+## Captura automática
+
+Em **Configurar → Captura**, ative a opção por conta e marque as bolas que o bot pode usar. A cada corpo de selvagem derrotado, ele tenta uma única bola, na ordem selecionada, usando apenas o inventário atual. Ele não compra bolas; para repor, configure uma regra na aba **Estoque**. A captura vem desligada por padrão.
 
 ## Fase 3 — modos de objetivo
 

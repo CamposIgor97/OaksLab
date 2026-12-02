@@ -106,6 +106,7 @@ class InstanceSettingsDialog(QDialog):
         self.mode_tab = ModeTab(self.cfg.mode, self.snap)
         tabs.addTab(self.mode_tab, "Modo")
         tabs.addTab(self._stock_tab(), "Estoque")
+        tabs.addTab(self._capture_tab(), "Captura")
         tabs.addTab(self._automation_tab(), "Automações do jogo")
         tabs.addTab(self._bonus_tab(), "Bônus")
         root.addWidget(tabs, 1)
@@ -211,6 +212,36 @@ class InstanceSettingsDialog(QDialog):
         lay.addWidget(scroll, 1)
         if not self.snap.get("inventory"):
             lay.addWidget(_note("As quantidades aparecem quando a conta estiver online."))
+        return w
+
+    # ------------------------------------------------------------------ Automações
+    def _capture_tab(self) -> QWidget:
+        capture = self.cfg.capture
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        self.capture_on = QCheckBox("Capturar automaticamente todo Pokémon selvagem derrotado")
+        self.capture_on.setObjectName("bigCheck")
+        self.capture_on.setChecked(capture.enabled)
+        lay.addWidget(self.capture_on)
+        lay.addWidget(_note(
+            "O bot tenta uma bola por corpo, como o jogo permite. Só usa bolas já disponíveis na mochila; "
+            "não compra bolas automaticamente. Configure a reposição na aba Estoque se quiser."
+        ))
+        lay.addWidget(QLabel("Bolas permitidas, na ordem de preferência (marca as bolas que o bot pode usar):"))
+        self.capture_ball_checks: dict[int, QCheckBox] = {}
+        balls = [entry for entry in self.shop if entry.category == "ball"]
+        if not balls:
+            lay.addWidget(_note("O catálogo de bolas aparece quando a conta estiver online."))
+        for entry in balls:
+            cb = QCheckBox(f"{entry.name} · {num(entry.price)} ouro na loja")
+            cb.setChecked(entry.id in capture.ball_ids)
+            self.capture_ball_checks[entry.id] = cb
+            lay.addWidget(cb)
+        lay.addWidget(_note("Se mais de uma estiver marcada, o bot usa a primeira disponível na ordem acima."))
+        lay.addStretch(1)
+        self.capture_on.toggled.connect(lambda on: [cb.setEnabled(on) for cb in self.capture_ball_checks.values()])
+        for cb in self.capture_ball_checks.values():
+            cb.setEnabled(capture.enabled)
         return w
 
     # ------------------------------------------------------------------ Automações
@@ -362,6 +393,9 @@ class InstanceSettingsDialog(QDialog):
         c.stock.gold_reserve = self.gold_reserve.value()
         c.stock.max_spend_per_hour = self.max_hour.value()
         c.stock.rules = [r for r in (row.rule() for row in self.stock_rows) if r is not None]
+
+        c.capture.enabled = self.capture_on.isChecked()
+        c.capture.ball_ids = [i for i, cb in self.capture_ball_checks.items() if cb.isChecked()]
 
         a = c.automation
         a.manage = self.auto_manage.isChecked()

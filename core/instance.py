@@ -57,6 +57,7 @@ class InstanceListener(Protocol):
     def on_status(self, instance_id: str, status: Status, detail: str) -> None: ...
     def on_snapshot(self, instance_id: str, snapshot: dict) -> None: ...
     def on_log(self, instance_id: str, text: str) -> None: ...
+    def on_browser_window(self, instance_id: str, hwnd: int | None) -> None: ...
 
 
 def _npc_price(item_id: int) -> int:
@@ -81,6 +82,7 @@ class Instance:
         self.limiter = RateLimiter(cfg.actions_per_second, cfg.actions_burst)
         self.recorder: TrafficRecorder | None = None
         self.session: BrowserSession | None = None
+        self._zoom_percent = 100
         self._last_snapshot = 0.0
         self._snapshot_pending = False
         self._started_at: float | None = None
@@ -100,7 +102,7 @@ class Instance:
         return self.cfg.id
 
     # ---------------- ciclo de vida ----------------
-    async def start(self, pw: Playwright) -> None:
+    async def start(self, pw: Playwright, host_hwnd: int | None = None) -> None:
         if self.status not in (Status.STOPPED, Status.ERROR, Status.SESSION_ELSEWHERE):
             return
         self.state = GameState()
@@ -119,13 +121,26 @@ class Instance:
             on_frame=self._on_frame,
             on_event=self._on_hook_event,
             headless=self.headless,
+            host_hwnd=host_hwnd,
+            on_browser_window=lambda hwnd: getattr(
+                self.listener, "on_browser_window", lambda *_args: None
+            )(self.id, hwnd),
         )
         try:
             await self.session.start(pw, on_closed=self._on_browser_closed)
+            await self.session.set_zoom(self._zoom_percent)
         except Exception as exc:  # navegador não abriu
             log.exception("falha ao abrir navegador")
             self._close_recorder()
-            self._set_status(Status.ERROR, f"não abriu o navegador: {exc}")
+            error = str(exc)
+            if "target page, context or browser has been closed" in error.lower():
+                detail = (
+                    "o perfil do Chrome desta conta parece aberto em outra janela. Feche todas as janelas "
+                    "do Login normal e tente Abrir novamente."
+                )
+            else:
+                detail = f"não abriu o navegador: {error}"
+            self._set_status(Status.ERROR, detail)
             return
         self._set_status(Status.WAITING_LOGIN, "faça login na janela do jogo, se pedir")
         self._spawn(self._heartbeat())
@@ -169,6 +184,11 @@ class Instance:
 
     def is_online(self) -> bool:
         return self.session is not None and self.status == Status.ONLINE
+
+    async def set_zoom(self, percent: int) -> None:
+        self._zoom_percent = max(50, min(200, int(percent)))
+        if self.session is not None:
+            await self.session.set_zoom(self._zoom_percent)
 
     def shop(self) -> list[ShopEntry]:
         """O que o Market do NPC vende para esta conta (refeito quando o catálogo muda)."""
@@ -270,7 +290,9 @@ class Instance:
         self.engine.on_server_error(chave, texto)
 
     def _on_hook_event(self, kind: str, data: dict) -> None:
-        if kind == "ws-close":
+        if kind == "embed-failed":
+            self._log("não foi possível embutir a janela do jogo; ela pode ter aberto fora do deck")
+        elif kind == "ws-close":
             code = data.get("code")
             if code == WS_CLOSE_REPLACED:
                 self._set_status(Status.SESSION_ELSEWHERE, "a conta foi aberta em outro lugar; o bot não retoma sozinho")

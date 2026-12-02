@@ -55,6 +55,12 @@ class BonusConfig(BaseModel):
     incubator: bool = True      # pôr ovos nas chocadeiras livres
 
 
+class CaptureConfig(BaseModel):
+    enabled: bool = False
+    # Ordem de preferência; só usa bolas que já estão no inventário.
+    ball_ids: list[int] = Field(default_factory=lambda: [1])
+
+
 class ModeConfig(BaseModel):
     """Objetivo da conta (fase 3): o bot escolhe a hunt e o pokemon ativo sozinho."""
     # off = não mexe em hunt nem no ativo; xp / gold = farm; hunt = hunt fixa ou aleatórias
@@ -104,6 +110,7 @@ class InstanceConfig(BaseModel):
     # Chave geral: com False o bot só observa (painel e gravação), não envia nada.
     actions_enabled: bool = True
     stock: StockConfig = Field(default_factory=StockConfig)
+    capture: CaptureConfig = Field(default_factory=CaptureConfig)
     automation: GameAutomationConfig = Field(default_factory=GameAutomationConfig)
     bonuses: BonusConfig = Field(default_factory=BonusConfig)
     mode: ModeConfig = Field(default_factory=ModeConfig)

@@ -44,11 +44,14 @@ class BotRuntime:
         return asyncio.run_coroutine_threadsafe(coro, self.loop)
 
     # ---- comandos (chamados pela interface) ----
-    def start_instance(self, instance_id: str) -> Future:
-        return self.submit(self._start_instance(instance_id))
+    def start_instance(self, instance_id: str, host_hwnd: int | None = None) -> Future:
+        return self.submit(self._start_instance(instance_id, host_hwnd))
 
     def stop_instance(self, instance_id: str) -> Future:
         return self.submit(self.instances[instance_id].stop())
+
+    def set_instance_zoom(self, instance_id: str, percent: int) -> Future:
+        return self.submit(self.instances[instance_id].set_zoom(percent))
 
     def update_instance_config(self, cfg) -> Future:
         async def apply() -> None:
@@ -70,9 +73,9 @@ class BotRuntime:
             self._pw = await self._pw_cm.start()
         return self._pw
 
-    async def _start_instance(self, instance_id: str) -> None:
+    async def _start_instance(self, instance_id: str, host_hwnd: int | None = None) -> None:
         pw = await self._playwright()
-        await self.instances[instance_id].start(pw)
+        await self.instances[instance_id].start(pw, host_hwnd)
 
     async def _shutdown(self) -> None:
         await asyncio.gather(*(i.stop() for i in self.instances.values()), return_exceptions=True)
