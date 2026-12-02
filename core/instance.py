@@ -1,0 +1,442 @@
+"""Uma instância = uma conta rodando: navegador + estado + estatísticas + gravador + envio de ações.
+
+Não conhece a interface: avisa mudanças por callbacks (`listener`), que a camada de
+interface converte em sinais Qt.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from enum import Enum
+from typing import Callable, Protocol
+
+from playwright.async_api import Playwright
+
+from bot.engine import BotEngine
+from bot.meter import HuntMeter
+from bot.modes import ModeTask, ranking_request
+from bot.planner import Choice, Planner, potions_available
+from browser.session import BrowserSession
+from core import paths
+from core.actions import ActionRejected, RateLimiter, check_allowed
+from core.config import AppConfig, InstanceConfig
+from core.recorder import TrafficRecorder
+from core.session_stats import SessionStats
+from core.state import GameState
+from game.catalog import ITEM_DB, ShopEntry, build_shop
+from game.species import SPECIES_DB
+
+log = logging.getLogger(__name__)
+
+# Códigos de fechamento e chaves de erro vistos no cliente do jogo (app.js v1.503.6).
+WS_CLOSE_REPLACED = 4001  # a conta abriu em outro lugar
+FATAL_ERROR_KEYS = {
+    "auth.contaBanida": "conta banida",
+    "auth.ipBanido": "rede banida",
+    "auth.provedorBanido": "rede banida",
+    "auth.contaExcluida": "conta excluída",
+    "login.limiteOnlineIp": "limite de contas online nesta rede",
+}
+LOGIN_ERROR_KEYS = {"auth.sessaoInvalida", "auth.precisaLogin", "conta.saiuDeTodos"}
+SLOW_DOWN_HINTS = ("devagar", "muitas mensagens")
+
+
+class Status(str, Enum):
+    STOPPED = "parada"
+    STARTING = "abrindo"
+    WAITING_LOGIN = "aguardando login"
+    ONLINE = "online"
+    RECONNECTING = "reconectando"
+    SESSION_ELSEWHERE = "aberta em outro lugar"
+    ERROR = "erro"
+
+
+class InstanceListener(Protocol):
+    def on_status(self, instance_id: str, status: Status, detail: str) -> None: ...
+    def on_snapshot(self, instance_id: str, snapshot: dict) -> None: ...
+    def on_log(self, instance_id: str, text: str) -> None: ...
+
+
+def _npc_price(item_id: int) -> int:
+    return int((ITEM_DB.items.get(int(item_id)) or {}).get("npcPrice") or 0)
+
+
+class Instance:
+    SNAPSHOT_INTERVAL = 0.5  # s — a interface não precisa de mais que 2 atualizações por segundo
+    RANKING_EVERY_S = 60.0   # recalcula o ranking de hunts (antes, se o time/nível/modo mudar)
+    RANKING_ROWS = 80        # linhas do ranking mandadas para a tela
+
+    def __init__(self, app_cfg: AppConfig, cfg: InstanceConfig, listener: InstanceListener,
+                 headless: bool = False) -> None:
+        self.app_cfg = app_cfg
+        self.cfg = cfg
+        self.listener = listener
+        self.headless = headless
+        self.status = Status.STOPPED
+        self.status_detail = ""
+        self.state = GameState()
+        self.stats = SessionStats()
+        self.limiter = RateLimiter(cfg.actions_per_second, cfg.actions_burst)
+        self.recorder: TrafficRecorder | None = None
+        self.session: BrowserSession | None = None
+        self._last_snapshot = 0.0
+        self._snapshot_pending = False
+        self._started_at: float | None = None
+        self._tasks: set[asyncio.Task] = set()
+        self._shop_cache: tuple[int, list[ShopEntry]] | None = None
+        self.engine = BotEngine(self)
+        # fase 3: medição real por hunt × pokemon e ranking de hunts
+        self.meter = HuntMeter(paths.MEASURE_DIR / f"{cfg.id}.json", price_of=_npc_price)
+        self.planner = Planner()
+        self.ranking: list[Choice] = []
+        self.ranking_metric = "xp"
+        self._ranking_at = -1e9
+        self._ranking_sig: tuple | None = None
+
+    @property
+    def id(self) -> str:
+        return self.cfg.id
+
+    # ---------------- ciclo de vida ----------------
+    async def start(self, pw: Playwright) -> None:
+        if self.status not in (Status.STOPPED, Status.ERROR, Status.SESSION_ELSEWHERE):
+            return
+        self.state = GameState()
+        self.stats = SessionStats()
+        self.stats.reset()
+        self._started_at = time.time()
+        self._set_status(Status.STARTING)
+        if self.cfg.record_traffic:
+            self.recorder = TrafficRecorder(paths.recordings_dir(self.id), self.cfg.record_max_per_type)
+            path = self.recorder.open()
+            self._log(f"gravando tráfego em {path.name}")
+        self.session = BrowserSession(
+            profile_dir=paths.profile_dir(self.id),
+            url=self.app_cfg.game_url,
+            channel=self.app_cfg.browser_channel,
+            on_frame=self._on_frame,
+            on_event=self._on_hook_event,
+            headless=self.headless,
+        )
+        try:
+            await self.session.start(pw, on_closed=self._on_browser_closed)
+        except Exception as exc:  # navegador não abriu
+            log.exception("falha ao abrir navegador")
+            self._close_recorder()
+            self._set_status(Status.ERROR, f"não abriu o navegador: {exc}")
+            return
+        self._set_status(Status.WAITING_LOGIN, "faça login na janela do jogo, se pedir")
+        self._spawn(self._heartbeat())
+        self._spawn(asyncio.to_thread(ITEM_DB.ensure_loaded))
+        self._spawn(self.engine.run())
+        self._spawn(self._planner_loop())
+
+    async def stop(self) -> None:
+        for task in list(self._tasks):
+            task.cancel()
+        self.meter.save(force=True)
+        if self.session is not None:
+            session, self.session = self.session, None
+            try:
+                await session.stop()
+            except Exception:
+                log.exception("erro ao fechar navegador")
+        self._close_recorder()
+        self._set_status(Status.STOPPED)
+
+    def _on_browser_closed(self) -> None:
+        if self.session is None:
+            return  # fechamento pedido por nós
+        self.session = None
+        for task in list(self._tasks):
+            task.cancel()
+        self.meter.save(force=True)
+        self._close_recorder()
+        self._log("janela do jogo foi fechada")
+        self._set_status(Status.STOPPED)
+
+    # ---------------- configuração e dados para o motor ----------------
+    def update_config(self, cfg: InstanceConfig) -> None:
+        """Troca a configuração com a conta rodando (vale a partir do próximo tique)."""
+        if cfg.mode != self.cfg.mode:
+            self._ranking_sig = None  # modo mudou: refaz o ranking no próximo ciclo
+        self.cfg = cfg
+        self.limiter.rate = max(cfg.actions_per_second, 0.05)
+        self.limiter.burst = max(cfg.actions_burst, 1)
+        self._request_snapshot(force=True)
+
+    def is_online(self) -> bool:
+        return self.session is not None and self.status == Status.ONLINE
+
+    def shop(self) -> list[ShopEntry]:
+        """O que o Market do NPC vende para esta conta (refeito quando o catálogo muda)."""
+        bolas = self.state.catalogs.get("catalogoBolas")
+        key = hash((id(bolas), len(ITEM_DB.items)))
+        if self._shop_cache is None or self._shop_cache[0] != key:
+            self._shop_cache = (key, build_shop(bolas, ITEM_DB))
+        return self._shop_cache[1]
+
+    # ---------------- envio de ações ----------------
+    async def send(self, msg: dict) -> bool:
+        """Envia uma ação ao jogo respeitando a lista de permitidas e o ritmo."""
+        try:
+            check_allowed(msg)
+        except ActionRejected as exc:
+            self._log(f"bloqueado: {exc}")
+            return False
+        if self.session is None or self.status != Status.ONLINE:
+            self._log(f"não enviado (instância {self.status.value}): {msg.get('t')}")
+            return False
+        await self.limiter.acquire()
+        result = await self.session.send(msg)
+        if not result.get("ok"):
+            self._log(f"falhou {msg.get('t')}: {result.get('erro')}")
+            return False
+        return True
+
+    # ---------------- mensagens do jogo ----------------
+    def _on_frame(self, direction: str, payload: str | bytes) -> None:
+        if self.recorder is not None:
+            self.recorder.record(direction, payload)
+        if direction != "in" or isinstance(payload, bytes):
+            return
+        try:
+            msg = json.loads(payload)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(msg, dict):
+            return
+        self._handle(msg)
+
+    def _handle(self, msg: dict) -> None:
+        t = msg.get("t")
+        if t == "welcome":
+            self.state.apply(msg)
+            self._set_status(Status.ONLINE, f"logado como {self.state.nick or '?'}")
+            self._log(f"conectado: {self.state.nick} · Nv {self.state.level} · {len(self.state.hunts)} hunts")
+            self._location_changed()
+        elif t == "estado":
+            if self.state.apply(msg):
+                self._location_changed()
+        elif t == "batalha":
+            events = msg.get("ev") or []
+            self.stats.on_battle_events(events)
+            self.meter.on_battle_events(events)
+            self._notable_events(events)
+            self.engine.on_battle_events(events)
+            self._request_snapshot()
+        elif t == "erro":
+            self._on_server_error(msg)
+        elif t == "passe":
+            self.engine.on_message(msg)
+
+    def _location_changed(self) -> None:
+        self.stats.set_location(self.state.hunt_slug, self.state.in_center)
+        self.meter.observe(self.state)
+        self._request_snapshot()
+
+    def _notable_events(self, events: list[dict]) -> None:
+        for e in events:
+            k = e.get("k")
+            if k == "capturado":
+                p = e.get("pokemon") or {}
+                shiny = "✨ SHINY " if p.get("shiny") else ""
+                self._log(f"capturou {shiny}{p.get('nome')} Nv {p.get('level')} q{p.get('quality')}")
+            elif k == "levelup":
+                self._log(f"subiu de nível: {e.get('nome') or ''} {e.get('level') or ''}".strip())
+            elif k == "morte" and e.get("quem") == "jogador":
+                p = self.state.pokemon(e.get("id")) or {}
+                self._log(f"pokemon desmaiou: {p.get('nome') or e.get('nome') or '?'}")
+            elif k == "morte" and e.get("quem") == "treinador":
+                self._log("treinador nocauteado: foi para o Centro")
+            elif k == "xpPerdido":
+                self._log(f"perdeu {e.get('qtd')} XP no nocaute")
+            elif k == "compra":
+                self._log(f"compra: {e.get('qtd')} {e.get('nome')} por {e.get('gasto')} ouro")
+
+    def _on_server_error(self, msg: dict) -> None:
+        chave = msg.get("chave") or ""
+        texto = str(msg.get("msg") or chave)
+        if chave in FATAL_ERROR_KEYS:
+            self._set_status(Status.ERROR, FATAL_ERROR_KEYS[chave])
+        elif chave in LOGIN_ERROR_KEYS:
+            self._set_status(Status.WAITING_LOGIN, "sessão expirada: faça login de novo")
+        if any(h in texto.lower() for h in SLOW_DOWN_HINTS) or "devagar" in chave.lower():
+            self.limiter.slow_down(5.0)
+            self._log("servidor pediu calma: segurando ações por 5 s")
+        self._log(f"aviso do jogo: {texto}")
+        self.engine.on_server_error(chave, texto)
+
+    def _on_hook_event(self, kind: str, data: dict) -> None:
+        if kind == "ws-close":
+            code = data.get("code")
+            if code == WS_CLOSE_REPLACED:
+                self._set_status(Status.SESSION_ELSEWHERE, "a conta foi aberta em outro lugar; o bot não retoma sozinho")
+            elif self.status == Status.ONLINE:
+                self._set_status(Status.RECONNECTING, f"conexão caiu (código {code}); o jogo reconecta sozinho")
+        elif kind == "ws-open" and self.status == Status.RECONNECTING:
+            self._log("conexão reaberta, aguardando estado")
+
+    # ---------------- interface ----------------
+    async def _heartbeat(self) -> None:
+        while True:
+            await asyncio.sleep(1.0)
+            self.stats.tick()
+            if self.state.welcomed:
+                self.meter.observe(self.state)
+                self.meter.save()
+            self._request_snapshot()
+
+    # ---------------- ranking de hunts (fase 3) ----------------
+    async def _planner_loop(self) -> None:
+        loaded = await asyncio.to_thread(SPECIES_DB.ensure_loaded)
+        if not loaded:
+            self._log("não carregou o catálogo de espécies; os modos XP/Ouro/Hunt ficam parados")
+        while True:
+            try:
+                await self.refresh_ranking()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("falha no ranking de hunts")
+            await asyncio.sleep(5.0)
+
+    async def refresh_ranking(self, force: bool = False) -> None:
+        s = self.state
+        if not s.welcomed or not SPECIES_DB.loaded:
+            return
+        mode = self.cfg.mode
+        metric, ids, include = ranking_request(mode, s)
+        sig = (
+            metric, tuple(sorted(ids)) if ids else None, tuple(sorted(include)),
+            tuple((p.get("id"), p.get("level"), p.get("maxHp"), p.get("slot")) for p in s.team),
+            s.level, (s.eu.get("diaSazonal") or {}).get("chave"), mode.model_dump_json(),
+            potions_available(s),
+        )
+        now = time.monotonic()
+        if not force and sig == self._ranking_sig and now - self._ranking_at < self.RANKING_EVERY_S:
+            return
+        ranking = await asyncio.to_thread(self.planner.rank, s, mode, self.meter, metric, include, ids)
+        self.ranking, self.ranking_metric = ranking, metric
+        self._ranking_sig, self._ranking_at = sig, now
+        self._request_snapshot(force=True)
+
+    def ranking_age_s(self) -> float:
+        return time.monotonic() - self._ranking_at
+
+    def _request_snapshot(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if force or now - self._last_snapshot >= self.SNAPSHOT_INTERVAL:
+            self._last_snapshot = now
+            self.listener.on_snapshot(self.id, self.snapshot())
+
+    def snapshot(self) -> dict:
+        s = self.state
+        active = s.active_pokemon or {}
+        rates = self.stats.total.rates()
+        return {
+            "status": self.status.value,
+            "detail": self.status_detail,
+            "nick": s.nick,
+            "level": s.level,
+            "gold": s.gold,
+            "diamonds": s.diamonds,
+            "gems": s.gems,
+            "hunt": s.hunt_name(s.hunt_slug) if s.hunt_slug else None,
+            "hunt_level": s.hunt_level(s.hunt_slug),
+            "in_center": s.in_center,
+            "active": {
+                "nome": active.get("nome"),
+                "level": active.get("level"),
+                "hp": active.get("hp"),
+                "maxHp": active.get("maxHp"),
+                "shiny": bool(active.get("shiny")),
+            } if active else None,
+            "team_size": len(s.team),
+            "pokemons": len(s.pokemons),
+            "hunting_seconds": self.stats.total.seconds,
+            "kills": self.stats.total.kills,
+            "captures": self.stats.total.captures,
+            "shinies": self.stats.total.shinies,
+            "faints": self.stats.total.faints,
+            "knockouts": self.stats.total.knockouts,
+            "xp_lost": self.stats.total.xp_lost,
+            "actions_enabled": self.cfg.actions_enabled,
+            "tasks": self.engine.statuses(),
+            "mode": {
+                "mode": self.cfg.mode.mode,
+                "summary": self._mode_summary(),
+                "metric": self.ranking_metric,
+                "team": [
+                    {"id": p.get("id"), "nome": p.get("nome"), "level": p.get("level"),
+                     "tipos": p.get("tipos"), "starter": bool(p.get("starter"))}
+                    for p in s.team
+                ],
+                "hunts": [
+                    {"slug": h.get("slug"), "nome": h.get("nome"), "nivel": h.get("nivel"), "area": h.get("area")}
+                    for h in s.hunts if int(s.level or 0) >= int(h.get("nivel") or 0)
+                ],
+                "ranking": [c.as_row() for c in self.ranking[: self.RANKING_ROWS]],
+            },
+            # o que está valendo no jogo agora (a tela de configuração mostra e pode copiar)
+            "automation": self._automation_snapshot(),
+            "inventory": {
+                **{f"ball:{k}": v for k, v in s.balls.items()},
+                **{f"item:{k}": v for k, v in s.items.items()},
+            },
+            **{k: round(v) for k, v in rates.items()},
+            "recording": self.recorder.path.name if self.recorder and self.recorder.path else None,
+        }
+
+    def _mode_summary(self) -> dict:
+        task = next((t for t in self.engine.tasks if isinstance(t, ModeTask)), None)
+        return dict(task.summary) if task else {}
+
+    def _automation_snapshot(self) -> dict | None:
+        auto = self.state.automation
+        if not auto:
+            return None
+        out = {k: auto.get(k) for k in (
+            "autoPotion", "potionIds", "hpLimiar", "autoRevive", "reviveIds", "autoVoltarHunt") if k in auto}
+        ids = [*(auto.get("potionIds") or []), *(auto.get("reviveIds") or [])]
+        out["nomes"] = {i: self.item_name(i) for i in ids}
+        return out
+
+    def item_name(self, item_id) -> str:
+        """Nome do item: catálogo comum do jogo ou os itens próprios (itensNossos) do welcome."""
+        try:
+            item_id = int(item_id)
+        except (TypeError, ValueError):
+            return str(item_id)
+        if item_id in ITEM_DB.items:
+            return ITEM_DB.name(item_id)
+        for it in self.state.catalogs.get("itensNossos") or []:
+            if it.get("id") == item_id:
+                return it.get("name") or f"Item {item_id}"
+        return f"Item {item_id}"
+
+    def _set_status(self, status: Status, detail: str = "") -> None:
+        changed = (status, detail) != (self.status, self.status_detail)
+        self.status, self.status_detail = status, detail
+        if changed:
+            self.listener.on_status(self.id, status, detail)
+            if detail:
+                self._log(f"{status.value}: {detail}")
+            self.listener.on_snapshot(self.id, self.snapshot())
+
+    def _log(self, text: str) -> None:
+        log.info("[%s] %s", self.id, text)
+        self.listener.on_log(self.id, text)
+
+    def _close_recorder(self) -> None:
+        if self.recorder is not None:
+            self.recorder.close()
+            self._log(f"gravação salva: {self.recorder.path.name if self.recorder.path else '?'}")
+            self.recorder = None
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.ensure_future(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)

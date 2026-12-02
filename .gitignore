@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# config, gravações e logs ficam só na sua máquina (perfis com login ficam em %LOCALAPPDATA%\OaksLab)
+data/
+
+# Credenciais e arquivos locais
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
