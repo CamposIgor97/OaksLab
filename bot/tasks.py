@@ -41,7 +41,6 @@ class Ctx:
     log: Callable[[str], None]
     ranking: list = field(default_factory=list)   # bot.planner.Choice, a melhor primeiro
     ranking_age_s: float = 0.0
-    field: object | None = None                   # core.field.Field: corpos caídos na cena
 
 
 def fmt(n: float | int | None) -> str:
@@ -607,7 +606,8 @@ class IncubatorTask(Task):
 
 def default_tasks(spend_path: Path | None = None) -> list[Task]:
     # Ordem de prioridade dentro de um tique.
-    from bot.catch import CatchTask  # importa aqui: catch e modes usam Task e Ctx deste módulo
+    # importa aqui: capture e modes usam Task e Ctx deste módulo
+    from bot.capture import CaptureTask
     from bot.modes import ModeTask
-    return [AutomationTask(), ModeTask(), PasseTask(), PreyTask(), IncubatorTask(), StockTask(spend_path),
-            CatchTask()]
+    return [CaptureTask(), AutomationTask(), ModeTask(), PasseTask(), PreyTask(), IncubatorTask(),
+            StockTask(spend_path)]

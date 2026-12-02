@@ -60,20 +60,25 @@ class BonusConfig(BaseModel):
     incubator: bool = True      # pôr ovos nas chocadeiras livres
 
 
-class CatchConfig(BaseModel):
-    """Arremessar pokebola nos corpos caídos (o mesmo `ball.throw` do botão manual do jogo).
+class CaptureConfig(BaseModel):
+    """Captura (fase 4): uma bola por corpo de selvagem (bot/capture.py).
 
-    No jogo, arremessar sozinho é benefício VIP; sem VIP isto pode ir contra as regras do jogo.
-    Por isso vem desligado e respeita o ritmo da própria automação do jogo (1,2 s, um arremesso por corpo).
+    No jogo, arremessar sozinho é benefício VIP; sem VIP isto pode ir contra as regras do jogo
+    e a conta pode ser banida. Por isso vem desligada e a tela pede confirmação ao ligar.
     """
     enabled: bool = False
-    # uncaught = só espécies que faltam na Pokédex; all = todo corpo; species = só as escolhidas
-    targets: Literal["uncaught", "all", "species"] = "uncaught"
+    # missing = só espécies com menos de `until_count` capturas na Pokédex
+    # all = todo corpo (o shiny é sorteado no arremesso: caçar shiny é arremessar em tudo)
+    # species = só as espécies de `species_ids`
+    targets: Literal["missing", "all", "species"] = "missing"
+    until_count: int = Field(1, ge=1, le=999)
     species_ids: list[int] = Field(default_factory=list)
-    # com targets="species": para de arremessar numa espécie escolhida depois que ela entra na Pokédex
-    species_until_caught: bool = False
-    # bolas permitidas, em ordem: usa a primeira que ainda tiver na mochila
+    # com targets="species": para numa espécie quando ela tiver `until_count` capturas
+    species_until_count: bool = False
+    # Bolas permitidas; só usa as que já estão no inventário.
     ball_ids: list[int] = Field(default_factory=lambda: [1])
+    # Com mais de uma permitida: strong = a de maior catchRate primeiro, cheap = a mais barata
+    prefer: Literal["strong", "cheap"] = "strong"
 
 
 class ModeConfig(BaseModel):
@@ -126,10 +131,10 @@ class InstanceConfig(BaseModel):
     # Chave geral: com False o bot só observa (painel e gravação), não envia nada.
     actions_enabled: bool = True
     stock: StockConfig = Field(default_factory=StockConfig)
+    capture: CaptureConfig = Field(default_factory=CaptureConfig)
     automation: GameAutomationConfig = Field(default_factory=GameAutomationConfig)
     bonuses: BonusConfig = Field(default_factory=BonusConfig)
     mode: ModeConfig = Field(default_factory=ModeConfig)
-    catch: CatchConfig = Field(default_factory=CatchConfig)
 
 
 class AppConfig(BaseModel):

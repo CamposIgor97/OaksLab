@@ -14,6 +14,7 @@ class QtInstanceListener(QObject):
     status_changed = Signal(str, str, str)   # instance_id, status, detalhe
     snapshot_changed = Signal(str, object)   # instance_id, dict
     log_line = Signal(str, str)              # instance_id, texto
+    browser_window = Signal(str, object)     # instance_id, HWND nativo do Chromium
 
     def on_status(self, instance_id: str, status: Status, detail: str) -> None:
         self.status_changed.emit(instance_id, status.value, detail)
@@ -23,3 +24,6 @@ class QtInstanceListener(QObject):
 
     def on_log(self, instance_id: str, text: str) -> None:
         self.log_line.emit(instance_id, text)
+
+    def on_browser_window(self, instance_id: str, hwnd: int | None) -> None:
+        self.browser_window.emit(instance_id, hwnd)

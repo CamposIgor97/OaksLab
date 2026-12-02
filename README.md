@@ -2,7 +2,7 @@
 
 App de desktop que roda bots para o pokeidle.io — até 4 contas, cada uma com o seu modo. Documentação do jogo, da especificação e da arquitetura em [docs/](docs/README.md).
 
-**Estado atual: fase 3 em desenvolvimento** — o app abre a conta num Chrome próprio, mostra o jogo ao vivo no painel e já cuida sozinho de **estoque**, **automações do jogo** e **bônus diários** (Passe, Prey grátis, Chocadeira). O código também inclui os modos Farm XP, Farm Ouro e Hunt, com ranking de hunts e troca de pokemon. Essas funções ainda precisam de validação no jogo.
+**Estado atual: fase 3 concluída** — o app abre a conta num Chrome próprio, mostra o jogo ao vivo no painel e cuida sozinho de **estoque**, **automações do jogo** e **bônus diários** (Passe, Prey grátis, Chocadeira). Desde a fase 3 ele também **escolhe e troca de hunt e de pokemon ativo sozinho** nos modos **Farm XP**, **Farm Ouro** e **Hunt**, com um simulador de combate conferido com batalhas reais. A fase 4 começou: o bot já **arremessa bolas** sozinho (só nas espécies que faltam, ou em todo pokemon derrotado).
 
 ## Como rodar
 
@@ -20,12 +20,51 @@ Instalações anteriores reutilizam automaticamente os perfis em `%LOCALAPPDATA%
 
 ## Primeiro uso (uma conta)
 
-1. Clique em **Iniciar** na *Conta 1*. Abre uma janela do Chrome só desta conta (perfil próprio, separado do seu Chrome).
+1. No Deck, clique no botão de abrir (ícone de play) ao lado da *Conta 1*. Abre uma janela do Chrome só desta conta (perfil próprio, separado do seu Chrome).
 2. Faça login nessa janela. O login fica salvo no perfil da conta (em `%LOCALAPPDATA%\OaksLab\profiles`, fora do OneDrive); nas próximas vezes ela já abre logada.
-   - Se o captcha do login não passar nessa janela: clique em **Parar**, depois em **Login em janela normal**, faça login, **feche** essa janela e clique em **Iniciar**.
+   - Se o Google disser que o navegador não é seguro, use **Login** no painel Deck. O app fecha a sessão automatizada e abre o Chrome/Edge normal com o perfil daquela conta. Entre no jogo nessa janela, feche-a e clique em **Abrir** no painel da mesma conta. O Google pode bloquear navegadores controlados por automação ou embutidos em outro app.
 3. Quando o cartão ficar **online**, o painel passa a espelhar a conta.
 
 > A conta só joga em um lugar por vez. Se ela estiver aberta no seu Chrome normal, abrir no bot pausa a outra (e vice-versa). O cartão mostra **aberta em outro lugar** quando isso acontece, e o bot não retoma sozinho.
+
+## Quatro contas ao mesmo tempo
+
+O app tem duas abas: **Deck**, com quatro telas em grade 2×2 e controles individuais de abrir/fechar na barra lateral, e **Bot**, com o painel de controle. Abra cada conta pelo botão ao lado do nome. No Deck, use **Maximizar** no painel de uma conta e **Grade 2x2** para voltar; a tela ampliada usa zoom de 175% e a grade usa 100%. Minimizar a janela não para as contas; só **Fechar** o app encerra o runtime. Configuração, estado, ações, captura e tarefas são independentes por conta; o runtime e a janela do app são compartilhados.
+
+## Fase 4 (começo) — captura
+
+Em **Configurar → Captura**, ligue a captura da conta e escolha em quais corpos o bot arremessa:
+
+| Opção | O que o bot faz |
+| --- | --- |
+| **Só as espécies que faltam na Pokédex** (padrão) | Arremessa só em espécies com menos de N capturas (padrão 1). Assim que captura, para de gastar bola nela. No modo Hunt vale o maior entre N e as "capturas para concluir" da hunt. |
+| **Todo pokemon que derrotar na hunt** | Arremessa em todo corpo, de qualquer espécie. É assim que se caça shiny: o jogo sorteia o shiny em cada arremesso (1 em 24.000), então não dá para ver um shiny antes. |
+| **Só as espécies que eu escolher** | Arremessa só nas espécies marcadas na lista (com filtro por nome). Opcional: parar numa espécie quando ela tiver N capturas. |
+
+- **Uma bola por corpo**, como o jogo permite (errou, o corpo some). Se o jogo não responder ao arremesso, tenta mais uma vez enquanto o corpo existir (30 s).
+- **Bolas:** marque as que o bot pode usar e escolha se usa primeiro a mais forte (mais chance por corpo) ou a mais barata. Só usa o que já está na mochila; para repor, crie uma regra na aba **Estoque**.
+- Não arremessa no Safari, no Boss, no encontro místico nem na Casa, e fica parado se a automação VIP do jogo ("bola até capturar") estiver ligada, para não arremessar duas vezes.
+- A linha de tarefas no cartão mostra quantas bolas e capturas foram feitas na sessão.
+- A captura vem desligada por padrão e pede confirmação ao ligar.
+
+> **Captura e risco de banimento.** No jogo, arremessar sozinho é benefício VIP. Sem VIP, deixar o bot arremessar pode ir contra as regras do jogo e a conta pode ser banida. O bot não tenta se esconder: só joga dentro dos limites do próprio jogo (uma bola por corpo, no máximo um arremesso por tique, nada se a automação VIP do jogo já estiver ligada, e espera quando o jogo recusa). Ligar é por sua conta e risco; com VIP, prefira a automação de bolas do próprio jogo.
+
+## Fase 3 — modos de objetivo
+
+Em **Configurar → Modo** você escolhe o objetivo da conta:
+
+| Modo | O que o bot faz |
+| --- | --- |
+| **Farm XP** | Vai para a hunt que dá mais XP por hora. "XP do treinador" escolhe o melhor par hunt × pokemon; "Upar um pokemon" deixa o pokemon escolhido de ativo e acha a melhor hunt para ele. |
+| **Farm Ouro** | Vai para a hunt com mais **ouro líquido** por hora (ouro dos abates − custo estimado das poções). |
+| **Hunt** | Fica numa hunt fixa, ou sorteia hunts cuja espécie ainda não foi capturada e passa para a próxima quando ela entra na Pokédex. |
+
+- **Tipo × nível, sempre:** para cada hunt o bot escolhe o pokemon do time com a melhor vantagem de tipo. Um pokemon nunca vai para hunt acima do nível dele (Nv 18 não entra em Nv 19, a menos que você libere em *Regras*), e só usa pokemon até o nível do treinador + 5 (o inicial sempre pode).
+- **Sobrevivência:** a hunt sai da lista se um golpe do selvagem, ou uma luta inteira, tirar mais que 1/margem do HP (margem padrão 3×). Se um pokemon desmaiar numa hunt, ela sai da lista para ele.
+- **Estimado + medido:** o simulador usa as fórmulas do jogo (dano, efetividade ampliada da hunt, selvagem ×1,8, HP ×5, recarga dos golpes, Dia Sazonal). Depois de ~10 min numa hunt vale o número medido de verdade (salvo em `data/measure/`). De hora em hora ele mede a 2ª melhor por alguns minutos.
+- **Trocas seguras:** só troca de hunt fora de luta, com 12 s entre trocas de área e 4 s entre trocas de ativo; fica no mínimo 10 min numa hunt que escolheu e só troca se a outra render 10% a mais (ajustável). No Centro espera a volta automática. Nunca usa "desistir do combate". Não mexe em nada durante Safari, Boss, Místico ou Casa.
+- A tabela da aba **Modo** mostra, para o time atual, as hunts com melhor pokemon, abates/h, XP/h, ouro/h, poções/h, ouro líquido/h, se o número é estimado ou medido e se a hunt é segura.
+- No modo Hunt, ligue a **Captura** para o bot arremessar nas espécies da hunt; a hunt conclui quando todas tiverem as capturas pedidas.
 
 ## Fase 2 — o que o bot faz sozinho
 
@@ -35,10 +74,7 @@ Clique em **Configurar** no cartão da conta:
 | --- | --- | --- |
 | **Estoque** | Regras por item do Market do NPC (4 bolas, 5 poções, 2 revives, com o ícone do jogo): "se tiver menos de X, completar até Y". Reserva de ouro que nunca é gasta e teto de gasto por hora. Cada compra tem no máximo 9.999 unidades. | nenhuma regra |
 | **Automações do jogo** | Mantém as automações do servidor do jogo: poção abaixo de X% de HP (quais poções), revive (quais), voltar para a hunt depois do Centro. "Copiar o que está no jogo" puxa o que já está valendo. | o bot não mexe |
-| **Captura** | Arremessa pokebola nos pokemons derrotados: só nas espécies que faltam na Pokédex, em todos, ou nas espécies que você escolher (com opção de parar depois de capturar). Você escolhe as bolas e a ordem (mais barata ou melhor primeiro). | **desligada** |
 | **Bônus** | Passe de Batalha do dia (vira 00:00 de Brasília), roletada grátis do Prey + escolha da espécie (vira 18:00), ovos nas chocadeiras livres. | ligados |
-
-> **Captura e risco de banimento.** No jogo, arremessar sozinho é benefício VIP. Sem VIP, deixar o bot arremessar pode ir contra as regras do jogo e a conta pode ser banida. O bot não tenta se esconder: só joga dentro dos limites do próprio jogo (uma bola por corpo, no mínimo 1,2 s entre arremessos, o mesmo ritmo da automação VIP; para no Centro, na arena do Boss, na Arena Mística e na Casa; se o jogo recusar ou não responder, espera 1, 2, 4… até 30 minutos). Por isso vem desligada e pede confirmação ao ligar. Ligar é por sua conta e risco; com VIP, prefira a automação de bolas do próprio jogo.
 
 - O botão **Bot agindo / Bot pausado** no cartão liga e desliga tudo de uma vez; pausado, o bot só observa.
 - A linha de tarefas no cartão mostra o que cada uma está fazendo ("resgatado hoje", "ativo: +10% dano em…", "comprando 1.516 Ultra Ball").

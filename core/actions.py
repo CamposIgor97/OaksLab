@@ -16,7 +16,7 @@ ALLOWED_TYPES: frozenset[str] = frozenset({
     "hunt.select", "team.active", "centro.ir", "centro.curar",
     # automações do próprio jogo
     "auto.set",
-    # captura: bola num corpo caído (bot/catch.py)
+    # captura: bola num corpo caído (bot/capture.py)
     "ball.throw",
     # loja do NPC (ouro)
     "shop.buy",

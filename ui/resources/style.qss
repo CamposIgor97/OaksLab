@@ -8,6 +8,49 @@ QWidget {
 QLabel#appTitle { font-size: 18pt; font-weight: 700; color: #ffffff; }
 QLabel#phase { color: #9ca3af; }
 
+/* Tema Gengar aplicado somente ao Deck; a aba Bot conserva o tema global. */
+QWidget#deckView { background: #100b1c; color: #f4eaff; }
+QLabel#deckAppTitle { color: #ffffff; font-size: 12pt; font-weight: 700; }
+QFrame#deckSidebar {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #211233, stop:1 #120d20);
+    border: 1px solid #7542a8; border-radius: 8px;
+}
+QLabel#deckSideBrand { color: #f8edff; font-size: 13pt; font-weight: 700; padding: 2px 5px 5px; }
+QLabel#deckSideTitle { color: #c9a6ed; font-size: 8pt; font-weight: 700; padding: 3px 5px; }
+QFrame#gengarBanner {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #31174c, stop:1 #19102d);
+    border: 1px solid #62358f; border-radius: 7px;
+}
+QLabel#gengarArt { background: transparent; border: none; }
+QFrame#accountRow { background: transparent; border: none; }
+QWidget#deckView QPushButton { background: #281a38; border-color: #51376b; color: #f4eaff; }
+QWidget#deckView QPushButton:hover { background: #3a2451; border-color: #9d5ac8; }
+QWidget#deckView QPushButton:pressed { background: #171020; }
+QFrame#deckPane { background: #1b1230; border: 2px solid #7542a8; border-radius: 7px; }
+QFrame#deckPane[disabled="true"] { background: #15101d; border-color: #49315f; border-style: dashed; }
+QFrame#deckPane QLabel { background: transparent; }
+QFrame#browserHost { background: #080610; border: none; border-radius: 0; }
+QLabel#deckTitle { color: #f8edff; font-weight: 700; font-size: 9pt; }
+QLabel#deckStatus { color: #a6f36b; font-size: 8pt; padding-left: 3px; }
+QLabel#deckDetail { color: #c8b4dc; font-size: 8pt; }
+QPushButton#accountNav { text-align: left; padding: 5px 6px; background: #211631; border-color: #49315f; color: #f1e5ff; }
+QPushButton#accountNav:hover { background: #302044; border-color: #8f58c4; }
+QPushButton#accountNav:checked { background: #3b2255; border-color: #c25bf2; }
+QPushButton#accountControl { background: #2b1a40; border: 1px solid #8a55bd; border-radius: 5px; }
+QPushButton#accountControl:hover { background: #4b2c68; border-color: #d65cff; }
+QPushButton#accountControl:disabled { background: #21182b; border-color: #493b56; }
+QWidget#deckView QPushButton#primary { background: #7a35a8; border-color: #b956da; color: #ffffff; font-weight: 700; }
+QWidget#deckView QPushButton#primary:hover { background: #9144c2; }
+QWidget#deckView QPushButton#deckAction { background: #2b1a40; border: 1px solid #7542a8; border-radius: 3px; padding: 0; }
+QWidget#deckView QPushButton#deckAction:hover { background: #4a2b65; border-color: #bd5ce5; }
+QWidget#deckView QCheckBox { color: #e7d7f5; spacing: 6px; }
+QWidget#deckView QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #8d61b0; border-radius: 4px; background: #1a1125; }
+QWidget#deckView QCheckBox::indicator:checked { background: #9c42c7; border-color: #d66bfa; }
+QTabWidget::pane { border: 1px solid #262b36; border-radius: 8px; top: -1px; background: #13161c; }
+QTabBar::tab { background: #171a21; border: 1px solid #262b36; padding: 7px 16px; margin-right: 4px;
+               border-top-left-radius: 8px; border-top-right-radius: 8px; color: #9ca3af; }
+QTabBar::tab:selected { background: #13161c; color: #ffffff; border-bottom-color: #13161c; }
+
 QFrame#card {
     background: #171a21;
     border: 1px solid #262b36;

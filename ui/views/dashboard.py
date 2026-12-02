@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Callable
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -24,11 +25,13 @@ MAX_LOG_LINES = 2000
 
 class DashboardView(QWidget):
     def __init__(self, cfg: AppConfig, runtime: BotRuntime, listener: QtInstanceListener,
-                 icons: IconProvider | None = None) -> None:
+                 icons: IconProvider | None = None,
+                 browser_host_handle: Callable[[str], int] | None = None) -> None:
         super().__init__()
         self.cfg = cfg
         self.runtime = runtime
         self.icons = icons or IconProvider()
+        self.browser_host_handle = browser_host_handle
         self.cards: dict[str, InstanceCard] = {}
         self._status: dict[str, str] = {}
         self._snapshots: dict[str, dict] = {}
@@ -41,18 +44,21 @@ class DashboardView(QWidget):
         top = QHBoxLayout()
         title = QLabel("Oak's Lab")
         title.setObjectName("appTitle")
-        phase = QLabel("Fase 3 · modos XP, Ouro e Hunt · estoque, automações do jogo e bônus diários")
+        phase = QLabel("Controles do bot · captura, modos XP, Ouro e Hunt por conta")
         phase.setObjectName("phase")
         self.btn_start_all = QPushButton("Iniciar contas ativas")
         self.btn_start_all.setObjectName("primary")
+        self.btn_enable_all = QPushButton("Ativar 4 contas")
         self.btn_stop_all = QPushButton("Parar todas")
         self.btn_start_all.clicked.connect(self.start_all)
+        self.btn_enable_all.clicked.connect(self.enable_all)
         self.btn_stop_all.clicked.connect(self.stop_all)
         top.addWidget(title)
         top.addSpacing(12)
         top.addWidget(phase)
         top.addStretch(1)
         top.addWidget(self.btn_start_all)
+        top.addWidget(self.btn_enable_all)
         top.addWidget(self.btn_stop_all)
         root.addLayout(top)
 
@@ -92,7 +98,8 @@ class DashboardView(QWidget):
     # ---- comandos ----
     def start_instance(self, instance_id: str) -> None:
         self._append(instance_id, "iniciando…")
-        self.runtime.start_instance(instance_id)
+        host_hwnd = self.browser_host_handle(instance_id) if self.browser_host_handle else None
+        self.runtime.start_instance(instance_id, host_hwnd)
 
     def stop_instance(self, instance_id: str) -> None:
         self.runtime.stop_instance(instance_id)
@@ -104,6 +111,15 @@ class DashboardView(QWidget):
         for ic in self.cfg.instances:
             if ic.enabled and not self._running(ic.id):
                 self.start_instance(ic.id)
+
+    def enable_all(self) -> None:
+        """Ativa os quatro cartões e inicia as sessões em seus perfis isolados."""
+        for ic in self.cfg.instances:
+            if not ic.enabled:
+                ic.enabled = True
+                self.cards[ic.id].set_enabled_config(True)
+        self.cfg.save()
+        self.start_all()
 
     def stop_all(self) -> None:
         for ic in self.cfg.instances:

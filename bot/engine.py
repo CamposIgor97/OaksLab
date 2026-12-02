@@ -70,7 +70,6 @@ class BotEngine:
             now=now, server_ms=self.host.state.server_now_ms(), log=self.host._log,
             ranking=list(getattr(self.host, "ranking", None) or []),
             ranking_age_s=self.host.ranking_age_s() if hasattr(self.host, "ranking_age_s") else 0.0,
-            field=getattr(self.host, "field", None),
         )
         for task in self.tasks:
             if not task.enabled(cfg) or now < task.retry_at:

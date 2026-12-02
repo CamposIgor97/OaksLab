@@ -163,7 +163,7 @@ class InstanceCard(QFrame):
         self.style().unpolish(self)
         self.style().polish(self)
         if not enabled:
-            self.detail.setText("Conta desativada. As outras contas entram na fase 6; dá para ativar e testar antes.")
+            self.detail.setText("Conta desativada. Use ‘Ativar 4 contas’ no topo para abrir as quatro sessões.")
         self._refresh_buttons()
 
     def set_status(self, status: str, detail: str) -> None:

@@ -48,11 +48,14 @@ class BotRuntime:
         return fut
 
     # ---- comandos (chamados pela interface) ----
-    def start_instance(self, instance_id: str) -> Future:
-        return self.submit(self._start_instance(instance_id), f"iniciar {instance_id}")
+    def start_instance(self, instance_id: str, host_hwnd: int | None = None) -> Future:
+        return self.submit(self._start_instance(instance_id, host_hwnd), f"iniciar {instance_id}")
 
     def stop_instance(self, instance_id: str) -> Future:
         return self.submit(self.instances[instance_id].stop(), f"parar {instance_id}")
+
+    def set_instance_zoom(self, instance_id: str, percent: int) -> Future:
+        return self.submit(self.instances[instance_id].set_zoom(percent))
 
     def update_instance_config(self, cfg) -> Future:
         async def apply() -> None:
@@ -76,7 +79,7 @@ class BotRuntime:
                 self._pw_cm = cm
             return self._pw
 
-    async def _start_instance(self, instance_id: str) -> None:
+    async def _start_instance(self, instance_id: str, host_hwnd: int | None = None) -> None:
         inst = self.instances[instance_id]
         try:
             pw = await self._playwright()
@@ -84,7 +87,7 @@ class BotRuntime:
             log.exception("Playwright não iniciou")
             inst.report_error(f"não iniciou o Playwright: {exc}")
             return
-        await inst.start(pw)
+        await inst.start(pw, host_hwnd)
 
     async def _shutdown(self) -> None:
         await asyncio.gather(*(i.stop() for i in self.instances.values()), return_exceptions=True)

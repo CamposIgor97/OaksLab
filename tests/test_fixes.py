@@ -276,7 +276,7 @@ class FakeSession:
     made: list["FakeSession"] = []
     hold = False                                             # True: start() espera release
 
-    def __init__(self, profile_dir, url, channel, on_frame, on_event, headless=False):
+    def __init__(self, profile_dir, url, channel, on_frame, on_event, headless=False, **_deck):
         self.on_frame, self.on_event = on_frame, on_event
         self.started = asyncio.Event()
         self.release = asyncio.Event()
@@ -291,6 +291,9 @@ class FakeSession:
 
     async def stop(self):
         self.closed = True
+
+    async def set_zoom(self, percent):
+        self.zoom = percent
 
     async def send(self, msg):
         return {"ok": True}

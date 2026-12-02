@@ -44,7 +44,9 @@ def main() -> int:
     runtime.start()
 
     window = MainWindow(cfg, runtime, listener)
-    window.show()
+    # Use all desktop space so every 2x2 tile has enough width for the game's
+    # desktop layout (the normal reference is roughly 16:9 per account).
+    window.showMaximized()
     if cfg.load_problem:
         QMessageBox.warning(window, "Configuração", cfg.load_problem)
     return app.exec()

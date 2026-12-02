@@ -25,7 +25,6 @@ from core.actions import ActionRejected, RateLimiter, check_allowed
 from core.config import AppConfig, InstanceConfig
 from core.recorder import TrafficRecorder
 from core.session_stats import SessionStats
-from core.field import Field
 from core.state import GameState
 from game.catalog import ITEM_DB, ShopEntry, build_shop
 from game.species import SPECIES_DB
@@ -59,10 +58,19 @@ class InstanceListener(Protocol):
     def on_status(self, instance_id: str, status: Status, detail: str) -> None: ...
     def on_snapshot(self, instance_id: str, snapshot: dict) -> None: ...
     def on_log(self, instance_id: str, text: str) -> None: ...
+    def on_browser_window(self, instance_id: str, hwnd: int | None) -> None: ...
 
 
 def _npc_price(item_id: int) -> int:
     return int((ITEM_DB.items.get(int(item_id)) or {}).get("npcPrice") or 0)
+
+
+def _open_error(exc: Exception) -> str:
+    error = str(exc)
+    if "target page, context or browser has been closed" in error.lower():
+        return ("o perfil do Chrome desta conta parece aberto em outra janela. Feche todas as janelas "
+                "do Login normal e tente Abrir novamente.")
+    return f"não abriu o navegador: {error}"
 
 
 class Instance:
@@ -79,11 +87,11 @@ class Instance:
         self.status = Status.STOPPED
         self.status_detail = ""
         self.state = GameState()
-        self.field = Field()  # corpos caídos na cena (captura)
         self.stats = SessionStats()
         self.limiter = RateLimiter(cfg.actions_per_second, cfg.actions_burst)
         self.recorder: TrafficRecorder | None = None
         self.session: BrowserSession | None = None
+        self._zoom_percent = 100
         self._last_snapshot = 0.0
         self._snapshot_pending = False
         self._started_at: float | None = None
@@ -114,11 +122,10 @@ class Instance:
     def browser_open(self) -> bool:
         return self.session is not None
 
-    async def start(self, pw: Playwright) -> None:
+    async def start(self, pw: Playwright, host_hwnd: int | None = None) -> None:
         if self.session is not None or self.status not in (Status.STOPPED, Status.ERROR, Status.SESSION_ELSEWHERE):
             return
         self.state = GameState()
-        self.field.reset()
         self.stats = SessionStats()
         self.stats.reset()
         self.meter.pause()
@@ -130,6 +137,10 @@ class Instance:
             on_frame=lambda direction, payload: self._on_frame(session, direction, payload),
             on_event=lambda kind, data: self._on_hook_event(session, kind, data),
             headless=self.headless,
+            host_hwnd=host_hwnd,
+            on_browser_window=lambda hwnd: getattr(
+                self.listener, "on_browser_window", lambda *_args: None
+            )(self.id, hwnd),
         )
         self.session = session
         self._set_status(Status.STARTING)
@@ -143,13 +154,14 @@ class Instance:
                     path = self.recorder.open()
                     self._log(f"gravando tráfego em {path.name}")
                 await session.start(pw, on_closed=lambda: self._on_browser_closed(session))
+                await session.set_zoom(self._zoom_percent)
             except Exception as exc:  # navegador não abriu (ou abriu e a página não carregou)
                 log.exception("falha ao abrir navegador")
                 await self._close_session(session)
                 if self.session is session:
                     self.session = None
                     self._close_recorder()
-                    self._set_status(Status.ERROR, f"não abriu o navegador: {exc}")
+                    self._set_status(Status.ERROR, _open_error(exc))
                 return
             if self.session is not session:
                 await self._close_session(session)  # stop() chegou durante a abertura
@@ -212,6 +224,11 @@ class Instance:
 
     def is_online(self) -> bool:
         return self.session is not None and self.status == Status.ONLINE
+
+    async def set_zoom(self, percent: int) -> None:
+        self._zoom_percent = max(50, min(200, int(percent)))
+        if self.session is not None:
+            await self.session.set_zoom(self._zoom_percent)
 
     def shop(self) -> list[ShopEntry]:
         """O que o Market do NPC vende para esta conta (refeito quando o catálogo muda)."""
@@ -280,10 +297,6 @@ class Instance:
             self._on_server_error(msg)
         elif t == "passe":
             self.engine.on_message(msg)
-        elif t == "campo.init":
-            self.field.init(msg)
-        elif t == "campo":
-            self.field.apply(msg)
 
     def _location_changed(self) -> None:
         self.stats.set_location(self.state.hunt_slug, self.state.in_center)
@@ -328,7 +341,9 @@ class Instance:
             return
         try:
             data = data if isinstance(data, dict) else {}
-            if kind == "ws-close":
+            if kind == "embed-failed":
+                self._log("não foi possível embutir a janela do jogo; ela pode ter aberto fora do deck")
+            elif kind == "ws-close":
                 code = data.get("code")
                 if code == WS_CLOSE_REPLACED:
                     self._set_status(Status.SESSION_ELSEWHERE,
@@ -432,7 +447,6 @@ class Instance:
             "team_size": len(s.team),
             # espécies das hunts e o que já foi capturado (a aba Captura mostra para escolher)
             "species": [{"id": sid, "nome": nome, "caught": s.caught(sid) > 0} for sid, nome in s.species_list()],
-            "corpses": len(self.field.corpses()),
             "pokemons": len(s.pokemons),
             "hunting_seconds": self.stats.total.seconds,
             "kills": self.stats.total.kills,
