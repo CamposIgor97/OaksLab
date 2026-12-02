@@ -122,6 +122,11 @@ class ModeTask(Task):
             if e.get("k") == "hunt" and e.get("trocaLivreEm"):
                 self._troca_livre_ms = float(e["trocaLivreEm"])
 
+    def on_error(self, chave: str, texto: str, now: float) -> None:
+        # Sem isso a mesma recusa contava duas vezes: agora e de novo quando o prazo da confirmação vencesse.
+        self._pending = None
+        super().on_error(chave, texto, now)
+
     # ---- decisão ----
     async def run(self, ctx: Ctx) -> None:
         mode = ctx.cfg.mode
@@ -140,7 +145,8 @@ class ModeTask(Task):
         # confirmação da última ação
         if self._pending:
             kind, value = self._pending
-            done = (kind == "hunt" and state.hunt_slug == value) or \
+            # No Centro o huntSlug já costuma ser o da hunt pedida: só confirma quando saiu do Centro.
+            done = (kind == "hunt" and state.hunt_slug == value and not state.in_center) or \
                    (kind == "active" and state.eu.get("activeId") == value)
             if done:
                 self._pending = None

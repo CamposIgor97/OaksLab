@@ -172,6 +172,25 @@ class GameState:
         except (TypeError, ValueError):
             return str(species_id)
 
+    def species_id(self, name: str | None) -> int | None:
+        """Id da espécie pelo nome que aparece no campo (das espécies das hunts). None se não conhecida."""
+        if not name:
+            return None
+        wanted = name.strip().lower()
+        return next((sid for sid, n in self._species_names.items() if n.strip().lower() == wanted), None)
+
+    def species_list(self) -> list[tuple[int, str]]:
+        """(id, nome) de todas as espécies das hunts, em ordem de nome."""
+        return sorted(self._species_names.items(), key=lambda kv: kv[1].lower())
+
+    def caught(self, species_id: int) -> int:
+        """Quantas vezes a espécie foi capturada (Pokédex da conta: {"46": {"c": 1}})."""
+        entry = (self.eu.get("pokedex") or {}).get(str(species_id)) or {}
+        try:
+            return int(entry.get("c") or 0)
+        except (TypeError, ValueError, AttributeError):
+            return 0
+
     # ---- hunts (campos do jogo: slug, nome, area, nivel, especies[]) ----
     def hunt(self, slug: str | None) -> dict | None:
         if not slug:

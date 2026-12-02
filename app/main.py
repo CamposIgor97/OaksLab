@@ -5,7 +5,7 @@ import logging
 import sys
 import threading
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from core import paths
 from core.config import AppConfig
@@ -45,6 +45,8 @@ def main() -> int:
 
     window = MainWindow(cfg, runtime, listener)
     window.show()
+    if cfg.load_problem:
+        QMessageBox.warning(window, "Configuração", cfg.load_problem)
     return app.exec()
 
 

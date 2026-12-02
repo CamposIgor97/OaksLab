@@ -35,7 +35,10 @@ Clique em **Configurar** no cartão da conta:
 | --- | --- | --- |
 | **Estoque** | Regras por item do Market do NPC (4 bolas, 5 poções, 2 revives, com o ícone do jogo): "se tiver menos de X, completar até Y". Reserva de ouro que nunca é gasta e teto de gasto por hora. Cada compra tem no máximo 9.999 unidades. | nenhuma regra |
 | **Automações do jogo** | Mantém as automações do servidor do jogo: poção abaixo de X% de HP (quais poções), revive (quais), voltar para a hunt depois do Centro. "Copiar o que está no jogo" puxa o que já está valendo. | o bot não mexe |
+| **Captura** | Arremessa pokebola nos pokemons derrotados: só nas espécies que faltam na Pokédex, em todos, ou nas espécies que você escolher (com opção de parar depois de capturar). Você escolhe as bolas e a ordem (mais barata ou melhor primeiro). | **desligada** |
 | **Bônus** | Passe de Batalha do dia (vira 00:00 de Brasília), roletada grátis do Prey + escolha da espécie (vira 18:00), ovos nas chocadeiras livres. | ligados |
+
+> **Captura e risco de banimento.** No jogo, arremessar sozinho é benefício VIP. Sem VIP, deixar o bot arremessar pode ir contra as regras do jogo e a conta pode ser banida. O bot não tenta se esconder: só joga dentro dos limites do próprio jogo (uma bola por corpo, no mínimo 1,2 s entre arremessos, o mesmo ritmo da automação VIP; para no Centro, na arena do Boss, na Arena Mística e na Casa; se o jogo recusar ou não responder, espera 1, 2, 4… até 30 minutos). Por isso vem desligada e pede confirmação ao ligar. Ligar é por sua conta e risco; com VIP, prefira a automação de bolas do próprio jogo.
 
 - O botão **Bot agindo / Bot pausado** no cartão liga e desliga tudo de uma vez; pausado, o bot só observa.
 - A linha de tarefas no cartão mostra o que cada uma está fazendo ("resgatado hoje", "ativo: +10% dano em…", "comprando 1.516 Ultra Ball").
@@ -43,6 +46,8 @@ Clique em **Configurar** no cartão da conta:
 - Nunca: diamante, Gemas, roletadas pagas do Prey, Twitch/Kick, Discord, votos, e "desistir do combate" (o jogo tira ~10% do XP do nível).
 
 ## Fase 0 — roteiro da descoberta (≈15 minutos)
+
+A gravação vem **desligada**. Para gravar, ponha `"record_traffic": true` na conta em `data/config.json` (com o app fechado) e inicie a conta. Desligue de novo quando terminar.
 
 Com a conta **online** no bot, faça à mão, na janela do jogo, o que o bot vai precisar automatizar. Cada clique seu vira um exemplo exato da mensagem que o bot vai enviar:
 
@@ -57,7 +62,7 @@ Com a conta **online** no bot, faça à mão, na janela do jogo, o que o bot vai
 9. Vá ao Centro Pokemon pelo botão **ir ao Centro** da hunt e volte (não use "desistir do combate": custa XP).
 10. Clique em **Parar**.
 
-A gravação fica em `data/recordings/conta1/` (arquivo `.jsonl` + `.summary.json`). Token, senha, e-mail e o id do aparelho são trocados por `***` antes de gravar. Ela permite confirmar os campos marcados **(verificar)** nos documentos.
+A gravação fica em `data/recordings/conta1/` (arquivo `.jsonl` + `.summary.json`). Campos com cara de segredo ou dado pessoal (token, senha, e-mail, aparelho, código 2FA, sessão…, em qualquer grafia) são trocados por `***` antes de gravar, e texto que não é JSON nunca é gravado. Ela permite confirmar os campos marcados **(verificar)** nos documentos.
 
 ## Estrutura
 
@@ -75,7 +80,8 @@ tests/     testes (`.venv\Scripts\python -m pytest`)
 
 ## Segurança embutida
 
-- O bot só consegue enviar os tipos de mensagem da lista em `core/actions.py`; a mesma lista é checada dentro da página. Compra com diamante, Gemas, chat, transferência de Coins, "desistir do combate" e ações irreversíveis de conta estão bloqueadas.
-- As gravações guardam só a contagem das mensagens de chat, amigos e avisos de outros jogadores, nunca o conteúdo.
+- O bot só consegue enviar os tipos de mensagem da lista em `core/actions.py` (só o que ele usa hoje), e os campos de cada uma passam por regras: compra no Market do NPC só com ouro e no máximo 9.999 por pedido, Prey só a roletada grátis, arremesso só com bola e corpo válidos. Lista e regras são checadas também dentro da página. Compra com diamante, Gemas, Mercado da Comunidade, chat, transferência de Coins, "desistir do combate" e ações irreversíveis de conta estão bloqueadas.
+- Estoque: cada compra só conta como feita quando a quantidade sobe de verdade (ou o jogo manda o evento da compra). O teto por hora usa o que o jogo cobrou e continua valendo depois de reiniciar o app.
+- As gravações guardam só a contagem das mensagens de chat, amigos, DMs, tickets e avisos de outros jogadores, nunca o conteúdo, nos dois sentidos.
 - Limite de 1 ação por segundo por conta (rajada de 3), e o bot segura as ações por 5 s quando o servidor pede calma.
 - Erros de conta (ban, sessão inválida, limite de contas online na mesma rede) e "aberta em outro lugar" mudam o status do cartão e aparecem no log.

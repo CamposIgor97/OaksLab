@@ -18,12 +18,14 @@ from bot.engine import BotEngine
 from bot.meter import HuntMeter
 from bot.modes import ModeTask, ranking_request
 from bot.planner import Choice, Planner, potions_available
+from bot.tasks import default_tasks
 from browser.session import BrowserSession
 from core import paths
 from core.actions import ActionRejected, RateLimiter, check_allowed
 from core.config import AppConfig, InstanceConfig
 from core.recorder import TrafficRecorder
 from core.session_stats import SessionStats
+from core.field import Field
 from core.state import GameState
 from game.catalog import ITEM_DB, ShopEntry, build_shop
 from game.species import SPECIES_DB
@@ -77,6 +79,7 @@ class Instance:
         self.status = Status.STOPPED
         self.status_detail = ""
         self.state = GameState()
+        self.field = Field()  # corpos caídos na cena (captura)
         self.stats = SessionStats()
         self.limiter = RateLimiter(cfg.actions_per_second, cfg.actions_burst)
         self.recorder: TrafficRecorder | None = None
@@ -85,8 +88,10 @@ class Instance:
         self._snapshot_pending = False
         self._started_at: float | None = None
         self._tasks: set[asyncio.Task] = set()
+        self._background: set[asyncio.Task] = set()
+        self._lock = asyncio.Lock()
         self._shop_cache: tuple[int, list[ShopEntry]] | None = None
-        self.engine = BotEngine(self)
+        self.engine = BotEngine(self, default_tasks(spend_path=paths.MEASURE_DIR / f"{cfg.id}.spend.json"))
         # fase 3: medição real por hunt × pokemon e ranking de hunts
         self.meter = HuntMeter(paths.MEASURE_DIR / f"{cfg.id}.json", price_of=_npc_price)
         self.planner = Planner()
@@ -100,33 +105,55 @@ class Instance:
         return self.cfg.id
 
     # ---------------- ciclo de vida ----------------
+    # - "navegador aberto" é `self.session is not None`; a interface mostra Parar/Iniciar por isso
+    #   (em "erro" ou "aberta em outro lugar" o navegador pode continuar aberto).
+    # - start() só abre se não houver sessão; stop() fecha a sessão em qualquer estado.
+    # - Callbacks de uma sessão que já não é a atual são ignorados.
+    # - self._lock serializa abrir e fechar o navegador: o perfil aceita um Chrome por vez.
+    @property
+    def browser_open(self) -> bool:
+        return self.session is not None
+
     async def start(self, pw: Playwright) -> None:
-        if self.status not in (Status.STOPPED, Status.ERROR, Status.SESSION_ELSEWHERE):
+        if self.session is not None or self.status not in (Status.STOPPED, Status.ERROR, Status.SESSION_ELSEWHERE):
             return
         self.state = GameState()
+        self.field.reset()
         self.stats = SessionStats()
         self.stats.reset()
+        self.meter.pause()
         self._started_at = time.time()
-        self._set_status(Status.STARTING)
-        if self.cfg.record_traffic:
-            self.recorder = TrafficRecorder(paths.recordings_dir(self.id), self.cfg.record_max_per_type)
-            path = self.recorder.open()
-            self._log(f"gravando tráfego em {path.name}")
-        self.session = BrowserSession(
+        session = BrowserSession(
             profile_dir=paths.profile_dir(self.id),
             url=self.app_cfg.game_url,
             channel=self.app_cfg.browser_channel,
-            on_frame=self._on_frame,
-            on_event=self._on_hook_event,
+            on_frame=lambda direction, payload: self._on_frame(session, direction, payload),
+            on_event=lambda kind, data: self._on_hook_event(session, kind, data),
             headless=self.headless,
         )
-        try:
-            await self.session.start(pw, on_closed=self._on_browser_closed)
-        except Exception as exc:  # navegador não abriu
-            log.exception("falha ao abrir navegador")
-            self._close_recorder()
-            self._set_status(Status.ERROR, f"não abriu o navegador: {exc}")
-            return
+        self.session = session
+        self._set_status(Status.STARTING)
+        async with self._lock:  # espera um fechamento anterior terminar
+            if self.session is not session:
+                return  # pediram para parar enquanto esperava
+            try:
+                if self.cfg.record_traffic:
+                    self._close_recorder()
+                    self.recorder = TrafficRecorder(paths.recordings_dir(self.id), self.cfg.record_max_per_type)
+                    path = self.recorder.open()
+                    self._log(f"gravando tráfego em {path.name}")
+                await session.start(pw, on_closed=lambda: self._on_browser_closed(session))
+            except Exception as exc:  # navegador não abriu (ou abriu e a página não carregou)
+                log.exception("falha ao abrir navegador")
+                await self._close_session(session)
+                if self.session is session:
+                    self.session = None
+                    self._close_recorder()
+                    self._set_status(Status.ERROR, f"não abriu o navegador: {exc}")
+                return
+            if self.session is not session:
+                await self._close_session(session)  # stop() chegou durante a abertura
+                return
         self._set_status(Status.WAITING_LOGIN, "faça login na janela do jogo, se pedir")
         self._spawn(self._heartbeat())
         self._spawn(asyncio.to_thread(ITEM_DB.ensure_loaded))
@@ -134,28 +161,44 @@ class Instance:
         self._spawn(self._planner_loop())
 
     async def stop(self) -> None:
-        for task in list(self._tasks):
-            task.cancel()
-        self.meter.save(force=True)
-        if self.session is not None:
-            session, self.session = self.session, None
-            try:
-                await session.stop()
-            except Exception:
-                log.exception("erro ao fechar navegador")
-        self._close_recorder()
-        self._set_status(Status.STOPPED)
+        session, self.session = self.session, None
+        await self._teardown(session, Status.STOPPED)
 
-    def _on_browser_closed(self) -> None:
+    def report_error(self, detail: str) -> None:
+        """Erro antes de existir navegador (ex.: o Playwright não iniciou)."""
         if self.session is None:
-            return  # fechamento pedido por nós
-        self.session = None
-        for task in list(self._tasks):
+            self._set_status(Status.ERROR, detail)
+
+    async def _teardown(self, session: BrowserSession | None, status: Status, detail: str = "") -> None:
+        """Fecha `session` (já tirada de self.session por quem chamou) e tudo que dependia dela."""
+        tasks = list(self._tasks)
+        for task in tasks:
             task.cancel()
+        if tasks:  # espera terminarem: nada da sessão velha pode estar no meio de um envio
+            await asyncio.gather(*tasks, return_exceptions=True)
         self.meter.save(force=True)
-        self._close_recorder()
+        self.meter.pause()
+        async with self._lock:
+            if session is not None:
+                await self._close_session(session)
+            self._close_recorder()
+        if self.session is None:  # ninguém abriu de novo enquanto fechava
+            self._set_status(status, detail)
+            self._request_snapshot(force=True)
+
+    @staticmethod
+    async def _close_session(session: BrowserSession) -> None:
+        try:
+            await session.stop()
+        except Exception:
+            log.exception("erro ao fechar navegador")
+
+    def _on_browser_closed(self, session: BrowserSession) -> None:
+        if self.session is not session:
+            return  # fechamento pedido por nós, ou de uma sessão antiga
+        self.session = None  # já: os avisos de "fechou" da aba e do contexto chegam juntos
         self._log("janela do jogo foi fechada")
-        self._set_status(Status.STOPPED)
+        self._detach(self._teardown(session, Status.STOPPED))
 
     # ---------------- configuração e dados para o motor ----------------
     def update_config(self, cfg: InstanceConfig) -> None:
@@ -197,18 +240,24 @@ class Instance:
         return True
 
     # ---------------- mensagens do jogo ----------------
-    def _on_frame(self, direction: str, payload: str | bytes) -> None:
-        if self.recorder is not None:
-            self.recorder.record(direction, payload)
-        if direction != "in" or isinstance(payload, bytes):
+    def _on_frame(self, session: BrowserSession, direction: str, payload: str | bytes) -> None:
+        # Chamado pelo Playwright: um erro aqui não pode escapar (o Playwright guarda a exceção
+        # do listener e a levanta na próxima chamada, inclusive de outra conta).
+        if self.session is not session:
             return
         try:
-            msg = json.loads(payload)
-        except json.JSONDecodeError:
-            return
-        if not isinstance(msg, dict):
-            return
-        self._handle(msg)
+            if self.recorder is not None:
+                self.recorder.record(direction, payload)
+            if direction != "in" or isinstance(payload, bytes):
+                return
+            try:
+                msg = json.loads(payload)
+            except json.JSONDecodeError:
+                return
+            if isinstance(msg, dict):
+                self._handle(msg)
+        except Exception:
+            log.exception("[%s] mensagem do jogo ignorada", self.id)
 
     def _handle(self, msg: dict) -> None:
         t = msg.get("t")
@@ -231,6 +280,10 @@ class Instance:
             self._on_server_error(msg)
         elif t == "passe":
             self.engine.on_message(msg)
+        elif t == "campo.init":
+            self.field.init(msg)
+        elif t == "campo":
+            self.field.apply(msg)
 
     def _location_changed(self) -> None:
         self.stats.set_location(self.state.hunt_slug, self.state.in_center)
@@ -257,7 +310,8 @@ class Instance:
                 self._log(f"compra: {e.get('qtd')} {e.get('nome')} por {e.get('gasto')} ouro")
 
     def _on_server_error(self, msg: dict) -> None:
-        chave = msg.get("chave") or ""
+        chave = msg.get("chave")
+        chave = chave if isinstance(chave, str) else ""
         texto = str(msg.get("msg") or chave)
         if chave in FATAL_ERROR_KEYS:
             self._set_status(Status.ERROR, FATAL_ERROR_KEYS[chave])
@@ -269,25 +323,45 @@ class Instance:
         self._log(f"aviso do jogo: {texto}")
         self.engine.on_server_error(chave, texto)
 
-    def _on_hook_event(self, kind: str, data: dict) -> None:
-        if kind == "ws-close":
-            code = data.get("code")
-            if code == WS_CLOSE_REPLACED:
-                self._set_status(Status.SESSION_ELSEWHERE, "a conta foi aberta em outro lugar; o bot não retoma sozinho")
-            elif self.status == Status.ONLINE:
-                self._set_status(Status.RECONNECTING, f"conexão caiu (código {code}); o jogo reconecta sozinho")
-        elif kind == "ws-open" and self.status == Status.RECONNECTING:
-            self._log("conexão reaberta, aguardando estado")
+    def _on_hook_event(self, session: BrowserSession, kind: str, data: dict) -> None:
+        if self.session is not session:
+            return
+        try:
+            data = data if isinstance(data, dict) else {}
+            if kind == "ws-close":
+                code = data.get("code")
+                if code == WS_CLOSE_REPLACED:
+                    self._set_status(Status.SESSION_ELSEWHERE,
+                                     "a conta foi aberta em outro lugar; o bot não retoma sozinho")
+                elif self.status == Status.ONLINE:
+                    self._set_status(Status.RECONNECTING, f"conexão caiu (código {code}); o jogo reconecta sozinho")
+            elif kind == "ws-open" and self.status == Status.RECONNECTING:
+                self._log("conexão reaberta, aguardando estado")
+            elif kind == "page-crash":
+                self._set_status(Status.ERROR, "a aba do jogo travou; clique em Parar e depois em Iniciar")
+        except Exception:
+            log.exception("[%s] evento do navegador ignorado", self.id)
 
     # ---------------- interface ----------------
     async def _heartbeat(self) -> None:
         while True:
             await asyncio.sleep(1.0)
+            try:
+                self._pulse()
+            except Exception:
+                log.exception("[%s] erro no pulso da instância", self.id)
+
+    def _pulse(self) -> None:
+        # Tempo de hunt e medição só contam com a conta online: desconectada (ou jogando
+        # em outro lugar), o estado guardado é velho e somaria horas sem abates.
+        if self.status == Status.ONLINE and self.state.welcomed:
             self.stats.tick()
-            if self.state.welcomed:
-                self.meter.observe(self.state)
-                self.meter.save()
-            self._request_snapshot()
+            self.meter.observe(self.state)
+            self.meter.save()
+        else:
+            self.stats.pause()
+            self.meter.pause()
+        self._request_snapshot()
 
     # ---------------- ranking de hunts (fase 3) ----------------
     async def _planner_loop(self) -> None:
@@ -339,6 +413,7 @@ class Instance:
         return {
             "status": self.status.value,
             "detail": self.status_detail,
+            "browser_open": self.browser_open,
             "nick": s.nick,
             "level": s.level,
             "gold": s.gold,
@@ -355,6 +430,9 @@ class Instance:
                 "shiny": bool(active.get("shiny")),
             } if active else None,
             "team_size": len(s.team),
+            # espécies das hunts e o que já foi capturado (a aba Captura mostra para escolher)
+            "species": [{"id": sid, "nome": nome, "caught": s.caught(sid) > 0} for sid, nome in s.species_list()],
+            "corpses": len(self.field.corpses()),
             "pokemons": len(s.pokemons),
             "hunting_seconds": self.stats.total.seconds,
             "kills": self.stats.total.kills,
@@ -437,6 +515,19 @@ class Instance:
             self.recorder = None
 
     def _spawn(self, coro) -> None:
+        """Tarefa da sessão atual: cancelada no stop()."""
         task = asyncio.ensure_future(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def _detach(self, coro) -> None:
+        """Tarefa que precisa sobreviver ao cancelamento das tarefas da sessão (ex.: o próprio fechamento)."""
+        task = asyncio.ensure_future(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        task.add_done_callback(_log_task_error)
+
+
+def _log_task_error(task: asyncio.Task) -> None:
+    if not task.cancelled() and task.exception() is not None:
+        log.error("tarefa de fundo falhou", exc_info=task.exception())

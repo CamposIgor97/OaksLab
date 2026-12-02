@@ -28,6 +28,7 @@ class BotRuntime:
         self._thread = threading.Thread(target=self._run, name="bot-runtime", daemon=True)
         self._pw_cm = None
         self._pw: Playwright | None = None
+        self._pw_lock = asyncio.Lock()  # "Iniciar contas ativas" abre várias ao mesmo tempo
         self.instances: dict[str, Instance] = {
             ic.id: Instance(cfg, ic, listener, headless=headless) for ic in cfg.instances
         }
@@ -40,20 +41,23 @@ class BotRuntime:
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
 
-    def submit(self, coro) -> Future:
-        return asyncio.run_coroutine_threadsafe(coro, self.loop)
+    def submit(self, coro, what: str = "comando do motor") -> Future:
+        """Agenda no loop do motor. Um erro que escapar vai para o log (nunca some calado)."""
+        fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        fut.add_done_callback(lambda f: _log_failure(f, what))
+        return fut
 
     # ---- comandos (chamados pela interface) ----
     def start_instance(self, instance_id: str) -> Future:
-        return self.submit(self._start_instance(instance_id))
+        return self.submit(self._start_instance(instance_id), f"iniciar {instance_id}")
 
     def stop_instance(self, instance_id: str) -> Future:
-        return self.submit(self.instances[instance_id].stop())
+        return self.submit(self.instances[instance_id].stop(), f"parar {instance_id}")
 
     def update_instance_config(self, cfg) -> Future:
         async def apply() -> None:
             self.instances[cfg.id].update_config(cfg)
-        return self.submit(apply())
+        return self.submit(apply(), f"configurar {cfg.id}")
 
     def shutdown(self, timeout: float = 15.0) -> None:
         try:
@@ -65,17 +69,33 @@ class BotRuntime:
 
     # ---- implementação ----
     async def _playwright(self) -> Playwright:
-        if self._pw is None:
-            self._pw_cm = async_playwright()
-            self._pw = await self._pw_cm.start()
-        return self._pw
+        async with self._pw_lock:
+            if self._pw is None:
+                cm = async_playwright()
+                self._pw = await cm.start()
+                self._pw_cm = cm
+            return self._pw
 
     async def _start_instance(self, instance_id: str) -> None:
-        pw = await self._playwright()
-        await self.instances[instance_id].start(pw)
+        inst = self.instances[instance_id]
+        try:
+            pw = await self._playwright()
+        except Exception as exc:
+            log.exception("Playwright não iniciou")
+            inst.report_error(f"não iniciou o Playwright: {exc}")
+            return
+        await inst.start(pw)
 
     async def _shutdown(self) -> None:
         await asyncio.gather(*(i.stop() for i in self.instances.values()), return_exceptions=True)
         if self._pw_cm is not None:
             await self._pw_cm.__aexit__(None, None, None)
             self._pw = self._pw_cm = None
+
+
+def _log_failure(fut: Future, what: str) -> None:
+    if fut.cancelled():
+        return
+    exc = fut.exception()
+    if exc is not None:
+        log.error("%s falhou", what, exc_info=exc)

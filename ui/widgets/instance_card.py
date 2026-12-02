@@ -17,7 +17,11 @@ STATUS_COLORS = {
     "aberta em outro lugar": "#f31260",
     "erro": "#f31260",
 }
-RUNNING = {"abrindo", "aguardando login", "online", "reconectando"}
+
+
+def is_running(snapshot: dict | None) -> bool:
+    """A conta tem navegador aberto? (vale também em "erro" e "aberta em outro lugar")."""
+    return bool((snapshot or {}).get("browser_open"))
 
 
 class _Stat(QFrame):
@@ -55,6 +59,7 @@ class InstanceCard(QFrame):
         self.setObjectName("card")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._status = "parada"
+        self._browser_open = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -173,6 +178,9 @@ class InstanceCard(QFrame):
         self._refresh_buttons()
 
     def set_snapshot(self, s: dict) -> None:
+        if "browser_open" in s and is_running(s) != self._browser_open:
+            self._browser_open = is_running(s)
+            self._refresh_buttons()
         if s.get("nick"):
             self.subtitle.setText(s["nick"])
         self.s_level.set(num(s.get("level")))
@@ -227,7 +235,7 @@ class InstanceCard(QFrame):
         return place
 
     def _refresh_buttons(self) -> None:
-        running = self._status in RUNNING
+        running = self._browser_open
         enabled = self._config_enabled
         self.btn_start.setVisible(enabled and not running)
         self.btn_stop.setVisible(enabled and running)

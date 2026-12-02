@@ -61,6 +61,10 @@ class SessionStats:
         self._hunt = hunt_slug
         self._hunting = bool(hunt_slug) and not in_center
 
+    def pause(self) -> None:
+        """Conta fora do ar: o intervalo até o próximo tique não entra no tempo de hunt."""
+        self._last_tick = None
+
     def tick(self) -> None:
         now = self.clock()
         if self._last_tick is not None and self._hunting:

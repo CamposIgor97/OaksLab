@@ -6,12 +6,17 @@ para que arquivos antigos continuem abrindo.
 from __future__ import annotations
 
 import json
+import logging
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from core import paths
+from core.fileio import write_text_atomic
+
+log = logging.getLogger(__name__)
 
 MAX_INSTANCES = 4
 INSTANCE_COLORS = ("#4f8cff", "#f5a524", "#17c964", "#c084fc")
@@ -55,6 +60,22 @@ class BonusConfig(BaseModel):
     incubator: bool = True      # pôr ovos nas chocadeiras livres
 
 
+class CatchConfig(BaseModel):
+    """Arremessar pokebola nos corpos caídos (o mesmo `ball.throw` do botão manual do jogo).
+
+    No jogo, arremessar sozinho é benefício VIP; sem VIP isto pode ir contra as regras do jogo.
+    Por isso vem desligado e respeita o ritmo da própria automação do jogo (1,2 s, um arremesso por corpo).
+    """
+    enabled: bool = False
+    # uncaught = só espécies que faltam na Pokédex; all = todo corpo; species = só as escolhidas
+    targets: Literal["uncaught", "all", "species"] = "uncaught"
+    species_ids: list[int] = Field(default_factory=list)
+    # com targets="species": para de arremessar numa espécie escolhida depois que ela entra na Pokédex
+    species_until_caught: bool = False
+    # bolas permitidas, em ordem: usa a primeira que ainda tiver na mochila
+    ball_ids: list[int] = Field(default_factory=lambda: [1])
+
+
 class ModeConfig(BaseModel):
     """Objetivo da conta (fase 3): o bot escolhe a hunt e o pokemon ativo sozinho."""
     # off = não mexe em hunt nem no ativo; xp / gold = farm; hunt = hunt fixa ou aleatórias
@@ -94,8 +115,9 @@ class InstanceConfig(BaseModel):
     name: str
     enabled: bool = False
     color: str = "#4f8cff"
-    # Fase 0: grava o tráfego do WebSocket para estudar o protocolo.
-    record_traffic: bool = True
+    # Fase 0: grava o tráfego do WebSocket para estudar o protocolo (desligado por padrão:
+    # a gravação guarda as ações da conta; ligue só quando precisar estudar uma mensagem).
+    record_traffic: bool = False
     # Quantas mensagens de cada tipo guardar por sessão de gravação (o resto só é contado).
     record_max_per_type: int = 300
     # Limite de ações enviadas pelo bot (o servidor segura rajadas por conta).
@@ -107,6 +129,7 @@ class InstanceConfig(BaseModel):
     automation: GameAutomationConfig = Field(default_factory=GameAutomationConfig)
     bonuses: BonusConfig = Field(default_factory=BonusConfig)
     mode: ModeConfig = Field(default_factory=ModeConfig)
+    catch: CatchConfig = Field(default_factory=CatchConfig)
 
 
 class AppConfig(BaseModel):
@@ -114,6 +137,16 @@ class AppConfig(BaseModel):
     # "chrome" usa o Google Chrome instalado; "chromium" usa o navegador do Playwright.
     browser_channel: Literal["chrome", "msedge", "chromium"] = "chrome"
     instances: list[InstanceConfig] = Field(default_factory=lambda: default_instances())
+    # Preenchido por load() quando o arquivo estava quebrado (não vai para o disco).
+    _load_problem: str | None = PrivateAttr(default=None)
+
+    @property
+    def load_problem(self) -> str | None:
+        return self._load_problem
+
+    @load_problem.setter
+    def load_problem(self, value: str | None) -> None:
+        self._load_problem = value
 
     def instance(self, instance_id: str) -> InstanceConfig:
         for inst in self.instances:
@@ -131,19 +164,34 @@ class AppConfig(BaseModel):
     # ---- persistência ----
     @classmethod
     def load(cls, path: Path | None = None) -> "AppConfig":
+        """Lê o config; se o arquivo estiver quebrado, guarda uma cópia e abre com o padrão.
+
+        O motivo fica em `load_problem` para a interface avisar.
+        """
         path = path or paths.CONFIG_FILE
+        problem: str | None = None
+        cfg: AppConfig | None = None
         if path.exists():
-            cfg = cls.model_validate_json(path.read_text(encoding="utf-8"))
-        else:
-            cfg = cls()
+            try:
+                cfg = cls.model_validate_json(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:  # ValidationError é ValueError
+                backup = path.with_name(f"{path.stem}.quebrado-{datetime.now():%Y%m%d-%H%M%S}{path.suffix}")
+                try:
+                    path.replace(backup)
+                    where = f"o arquivo antigo foi guardado como {backup.name}"
+                except OSError:
+                    where = "não deu para guardar uma cópia do arquivo antigo"
+                problem = f"{path.name} estava ilegível ({type(exc).__name__}); abri com a configuração padrão e {where}."
+                log.warning(problem)
+        cfg = cfg or cls()
         cfg._fill_missing_instances()
+        cfg.load_problem = problem
         return cfg
 
     def save(self, path: Path | None = None) -> None:
         path = path or paths.CONFIG_FILE
-        path.parent.mkdir(parents=True, exist_ok=True)
         data = self.model_dump(mode="json")
-        path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False))
 
     def _fill_missing_instances(self) -> None:
         existing = {i.id for i in self.instances}

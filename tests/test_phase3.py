@@ -404,12 +404,14 @@ class FakeHost:
     def __init__(self, state: GameState, cfg: InstanceConfig, ranking: list[Choice]) -> None:
         self.state, self.cfg, self.ranking = state, cfg, ranking
         self.sent: list[dict] = []
+        self.attempted: list[dict] = []   # tudo que o bot tentou, inclusive o que a lista barrou
         self.logs: list[str] = []
 
     def is_online(self) -> bool:
         return True
 
     async def send(self, msg: dict) -> bool:
+        self.attempted.append(msg)
         check_allowed(msg)
         self.sent.append(msg)
         return True
@@ -471,7 +473,8 @@ def test_xp_mode_moves_to_best_hunt_then_sets_best_pokemon():
     clock.t += 3
     tick(engine)
     assert len(host.sent) == 2 and "Shellder" in task.status
-    assert all(m["t"] not in ("centro.desistir",) for m in host.sent)
+    # olha o que o bot tentou enviar, não só o que passou: a lista barraria o desistir antes de chegar em `sent`
+    assert all(m["t"] != "centro.desistir" for m in host.attempted)
 
 
 def test_no_switch_during_combat_lock_or_in_center():

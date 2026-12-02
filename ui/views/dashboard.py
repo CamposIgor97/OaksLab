@@ -17,7 +17,7 @@ from core.runtime import BotRuntime
 from ui.bridge import QtInstanceListener
 from ui.icons import IconProvider
 from ui.views.instance_settings import InstanceSettingsDialog
-from ui.widgets.instance_card import RUNNING, InstanceCard
+from ui.widgets.instance_card import InstanceCard, is_running
 
 MAX_LOG_LINES = 2000
 
@@ -97,18 +97,21 @@ class DashboardView(QWidget):
     def stop_instance(self, instance_id: str) -> None:
         self.runtime.stop_instance(instance_id)
 
+    def _running(self, instance_id: str) -> bool:
+        return is_running(self._snapshots.get(instance_id))
+
     def start_all(self) -> None:
         for ic in self.cfg.instances:
-            if ic.enabled and self._status.get(ic.id, "parada") not in RUNNING:
+            if ic.enabled and not self._running(ic.id):
                 self.start_instance(ic.id)
 
     def stop_all(self) -> None:
         for ic in self.cfg.instances:
-            if self._status.get(ic.id, "parada") in RUNNING:
+            if self._running(ic.id):
                 self.stop_instance(ic.id)
 
     def manual_login(self, instance_id: str) -> None:
-        if self._status.get(instance_id, "parada") in RUNNING:
+        if self._running(instance_id):
             QMessageBox.information(self, "Login", "Pare a conta antes de abrir o login em janela normal.")
             return
         exe = find_browser_exe(self.cfg.browser_channel)

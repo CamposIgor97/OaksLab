@@ -16,7 +16,7 @@ from typing import Awaitable, Callable
 
 from playwright.async_api import BrowserContext, Page, Playwright, WebSocket
 
-from core.actions import ALLOWED_TYPES
+from core.actions import ALLOWED_TYPES, FIELD_RULES
 
 HOOK_FILE = Path(__file__).with_name("hook.js")
 
@@ -33,7 +33,9 @@ EventHandler = Callable[[str, dict], None]
 
 def build_hook_script() -> str:
     source = HOOK_FILE.read_text(encoding="utf-8")
-    return source.replace("__ALLOWED_TYPES__", json.dumps(sorted(ALLOWED_TYPES)))
+    return (source
+            .replace("__ALLOWED_TYPES__", json.dumps(sorted(ALLOWED_TYPES)))
+            .replace("__FIELD_RULES__", json.dumps(FIELD_RULES)))
 
 
 class BrowserSession:
@@ -73,6 +75,9 @@ class BrowserSession:
 
         self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
         self.page.on("websocket", self._on_websocket)
+        # A aba do jogo é a conta: fechada (mesmo com outras abas abertas) vale como janela fechada.
+        self.page.on("close", lambda _page: on_closed())
+        self.page.on("crash", lambda _page: self.on_event("page-crash", {}))
         await self.page.goto(self.url, wait_until="domcontentloaded")
 
     async def stop(self) -> None:

@@ -1,4 +1,4 @@
-"""Configuração de uma conta: Modo · Estoque · Automações do jogo · Bônus.
+"""Configuração de uma conta: Modo · Estoque · Automações do jogo · Captura · Bônus.
 
 Edita uma cópia da configuração; só vale quando o usuário clica em Salvar.
 """
@@ -6,12 +6,21 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox,
-    QPushButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QRadioButton,
+    QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from core.config import InstanceConfig, StockRule
-from game.catalog import CATEGORY_TITLES, MAX_PER_ORDER, ShopEntry
+from core.config import CatchConfig, InstanceConfig, StockRule
+from game.catalog import CATEGORY_TITLES, DEFAULT_BALLS, MAX_PER_ORDER, ShopEntry
+
+CATCH_RISK = (
+    "<b>Atenção:</b> no jogo, arremessar pokebola sozinho é benefício VIP. Sem VIP, deixar o bot "
+    "arremessar pode ir contra as regras do jogo e <b>a conta pode ser banida</b>. O bot não se esconde: "
+    "só joga dentro dos limites do próprio jogo (uma bola por corpo, no mínimo 1,2 s entre arremessos, "
+    "e para quando o jogo recusa). Ligar é por sua conta e risco."
+)
+BALL_ORDERS = [("cheap", "Mais barata primeiro"), ("best", "Melhor primeiro")]
 from ui.formatting import num
 from ui.icons import IconProvider
 from ui.views.mode_tab import ModeTab
@@ -36,6 +45,19 @@ def _note(text: str) -> QLabel:
     lab.setObjectName("note")
     lab.setWordWrap(True)
     return lab
+
+
+def order_balls(ids: list[int], prices: dict[int, int], order: str) -> list[int]:
+    """Ordem de uso das bolas: pelo preço do Market; as que não estão à venda contam como as melhores."""
+    ranked = sorted({int(i) for i in ids}, key=lambda i: (prices.get(i) is None, prices.get(i) or 0, i))
+    return ranked if order == "cheap" else ranked[::-1]
+
+
+def guess_ball_order(ids: list[int], prices: dict[int, int]) -> str:
+    ids = [int(i) for i in ids]
+    if len(ids) > 1 and ids == order_balls(ids, prices, "best") and ids != order_balls(ids, prices, "cheap"):
+        return "best"
+    return "cheap"
 
 
 class _StockRow:
@@ -107,6 +129,7 @@ class InstanceSettingsDialog(QDialog):
         tabs.addTab(self.mode_tab, "Modo")
         tabs.addTab(self._stock_tab(), "Estoque")
         tabs.addTab(self._automation_tab(), "Automações do jogo")
+        tabs.addTab(self._catch_tab(), "Captura")
         tabs.addTab(self._bonus_tab(), "Bônus")
         root.addWidget(tabs, 1)
 
@@ -311,6 +334,160 @@ class InstanceSettingsDialog(QDialog):
             cb.setChecked(i in (g.get("reviveIds") or []))
         self.auto_return.setChecked(bool(g.get("autoVoltarHunt")))
 
+    # ------------------------------------------------------------------ Captura
+    def _catch_balls(self) -> list[tuple[int, str, int | None, ShopEntry | None]]:
+        """(id, nome, preço, entrada do Market): as bolas do Market e as outras que a conta tem."""
+        out = [(e.id, e.name, e.price, e) for e in self.shop if e.category == "ball"]
+        known = {b[0] for b in out}
+        names = {int(b["id"]): b["nome"] for b in DEFAULT_BALLS}
+        names[5] = "Beast Ball"
+        extra = set(self.cfg.catch.ball_ids)
+        for key, qty in (self.snap.get("inventory") or {}).items():
+            if key.startswith("ball:") and key[5:].isdigit() and qty:
+                extra.add(int(key[5:]))
+        for bid in sorted(extra - known):
+            out.append((bid, names.get(bid, f"Bola #{bid}"), None, None))
+        return out
+
+    def _catch_tab(self) -> QWidget:
+        cc = self.cfg.catch
+        status = {t["key"]: t["status"] for t in self.snap.get("tasks") or []}
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        self.catch_on = QCheckBox("Arremessar pokebola nos pokemons derrotados")
+        self.catch_on.setObjectName("bigCheck")
+        self.catch_on.setChecked(cc.enabled)
+        lay.addWidget(self.catch_on)
+        risk = _note(CATCH_RISK)
+        risk.setTextFormat(Qt.RichText)
+        lay.addWidget(risk)
+        if "catch" in status:
+            s = QLabel(f"Agora: {status['catch']}")
+            s.setObjectName("statusLine")
+            lay.addWidget(s)
+
+        self.catch_box = QWidget()
+        box = QVBoxLayout(self.catch_box)
+        box.setContentsMargins(0, 8, 0, 0)
+
+        head = QLabel("Em quais pokemons")
+        head.setObjectName("sectionTitle")
+        box.addWidget(head)
+        self.catch_targets = QButtonGroup(self)
+        self.catch_radios: dict[str, QRadioButton] = {}
+        for key, text in (("uncaught", "Só espécies que ainda faltam na minha Pokédex"),
+                          ("all", "Todos os corpos"),
+                          ("species", "Só as espécies que eu escolher")):
+            rb = QRadioButton(text)
+            rb.setChecked(cc.targets == key)
+            self.catch_targets.addButton(rb)
+            self.catch_radios[key] = rb
+            box.addWidget(rb)
+
+        self.species_box = QWidget()
+        sp = QVBoxLayout(self.species_box)
+        sp.setContentsMargins(24, 2, 0, 0)
+        species = self.snap.get("species") or []
+        listed = {int(s["id"]) for s in species}
+        self._catch_hidden_species = [i for i in cc.species_ids if i not in listed]
+        self.species_filter = QLineEdit()
+        self.species_filter.setPlaceholderText("Filtrar espécies…")
+        self.species_filter.setClearButtonEnabled(True)
+        self.species_list = QListWidget()
+        self.species_list.setMinimumHeight(180)
+        for s in sorted(species, key=lambda s: str(s.get("nome") or "").casefold()):
+            text = str(s.get("nome") or f"#{s['id']}") + ("   · já capturado" if s.get("caught") else "")
+            item = QListWidgetItem(text)
+            item.setData(Qt.UserRole, int(s["id"]))
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if int(s["id"]) in cc.species_ids else Qt.Unchecked)
+            self.species_list.addItem(item)
+        self.species_filter.textChanged.connect(self._filter_species)
+        sp.addWidget(self.species_filter)
+        sp.addWidget(self.species_list, 1)
+        if not species:
+            sp.addWidget(_note("A lista de espécies aparece quando a conta estiver online."))
+        if self._catch_hidden_species:
+            sp.addWidget(_note(f"Mais {len(self._catch_hidden_species)} espécie(s) escolhida(s) antes "
+                               "que não estão na lista agora continuam valendo."))
+        self.species_until = QCheckBox("Parar de arremessar numa espécie depois de capturá-la")
+        self.species_until.setChecked(cc.species_until_caught)
+        sp.addWidget(self.species_until)
+        box.addWidget(self.species_box, 1)
+
+        box.addSpacing(10)
+        head = QLabel("Quais bolas")
+        head.setObjectName("sectionTitle")
+        box.addWidget(head)
+        balls = self._catch_balls()
+        self._catch_prices = {bid: price for bid, _n, price, _e in balls if price is not None}
+        grid = QGridLayout()
+        grid.setContentsMargins(24, 2, 0, 0)
+        self.catch_ball_checks: dict[int, QCheckBox] = {}
+        inv = self.snap.get("inventory") or {}
+        for i, (bid, name, _price, entry) in enumerate(balls):
+            have = inv.get(f"ball:{bid}")
+            cb = QCheckBox(name + (f" (tenho {num(have)})" if have is not None else ""))
+            cb.setChecked(bid in cc.ball_ids)
+            self.catch_ball_checks[bid] = cb
+            cell = QHBoxLayout()
+            if entry is not None:
+                cell.addWidget(self._icon_label(entry, 24))
+            cell.addWidget(cb)
+            cell.addStretch(1)
+            grid.addLayout(cell, i // 3, i % 3)
+        box.addLayout(grid)
+        order_row = QHBoxLayout()
+        order_row.setContentsMargins(24, 4, 0, 0)
+        order_row.addWidget(QLabel("Usar"))
+        self.catch_order = QComboBox()
+        for key, text in BALL_ORDERS:
+            self.catch_order.addItem(text, key)
+        self.catch_order.setCurrentIndex(
+            [k for k, _t in BALL_ORDERS].index(guess_ball_order(cc.ball_ids, self._catch_prices)))
+        order_row.addWidget(self.catch_order)
+        order_row.addWidget(_note("(quando acabar uma, passa para a próxima marcada)"))
+        order_row.addStretch(1)
+        box.addLayout(order_row)
+        lay.addWidget(self.catch_box, 1)
+
+        def refresh(*_):
+            self.catch_box.setEnabled(self.catch_on.isChecked())
+            self.species_box.setEnabled(self.catch_radios["species"].isChecked())
+        self.catch_on.toggled.connect(refresh)
+        for rb in self.catch_radios.values():
+            rb.toggled.connect(refresh)
+        refresh()
+        return w
+
+    def _filter_species(self, text: str) -> None:
+        needle = text.strip().casefold()
+        for i in range(self.species_list.count()):
+            item = self.species_list.item(i)
+            item.setHidden(bool(needle) and needle not in item.text().casefold())
+
+    def _catch_values(self) -> dict:
+        targets = next((k for k, rb in self.catch_radios.items() if rb.isChecked()), "uncaught")
+        species = [self.species_list.item(i).data(Qt.UserRole) for i in range(self.species_list.count())
+                   if self.species_list.item(i).checkState() == Qt.Checked]
+        chosen = [bid for bid, cb in self.catch_ball_checks.items() if cb.isChecked()]
+        return {
+            "enabled": self.catch_on.isChecked(),
+            "targets": targets,
+            "species_ids": sorted({int(i) for i in species} | set(self._catch_hidden_species)),
+            "species_until_caught": self.species_until.isChecked(),
+            "ball_ids": order_balls(chosen, self._catch_prices, self.catch_order.currentData() or "cheap"),
+        }
+
+    def _catch_problem(self, v: dict) -> str | None:
+        if not v["enabled"]:
+            return None
+        if not v["ball_ids"]:
+            return "Marque pelo menos uma bola para a captura."
+        if v["targets"] == "species" and not v["species_ids"]:
+            return "Escolha pelo menos uma espécie (ou mude para outra opção)."
+        return None
+
     # ------------------------------------------------------------------ Bônus
     def _bonus_tab(self) -> QWidget:
         b = self.cfg.bonuses
@@ -357,6 +534,19 @@ class InstanceSettingsDialog(QDialog):
         if problem:
             QMessageBox.warning(self, "Modo", problem)
             return
+        catch = self._catch_values()
+        problem = self._catch_problem(catch)
+        if problem:
+            QMessageBox.warning(self, "Captura", problem)
+            return
+        if catch["enabled"] and not c.catch.enabled:
+            answer = QMessageBox.question(
+                self, "Captura",
+                "Sem VIP, arremessar sozinho pode ir contra as regras do jogo e a conta pode ser banida.\n\n"
+                "Ligar a captura nesta conta mesmo assim?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return
         self.mode_tab.apply(c.mode)
         c.stock.enabled = self.stock_on.isChecked()
         c.stock.gold_reserve = self.gold_reserve.value()
@@ -371,6 +561,8 @@ class InstanceSettingsDialog(QDialog):
         a.auto_revive = self.auto_revive.isChecked()
         a.revive_ids = [i for i, cb in self.revive_checks.items() if cb.isChecked()]
         a.auto_return_hunt = self.auto_return.isChecked()
+
+        c.catch = CatchConfig.model_validate(catch)
 
         c.bonuses.passe = self.b_passe.isChecked()
         c.bonuses.prey_free = self.b_prey.isChecked()

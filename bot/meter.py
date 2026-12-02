@@ -77,6 +77,11 @@ class HuntMeter:
         return self.samples.get(key(slug, pokemon_id))
 
     # ---- entrada ----
+    def pause(self) -> None:
+        """Conta fora do ar: o tempo até a próxima observação não entra em nenhuma hunt."""
+        self._key = None
+        self._last = None
+
     def observe(self, state: GameState) -> None:
         """A cada estado do jogo: soma o tempo ao par (hunt, ativo) em que a conta estava."""
         now = self.clock()

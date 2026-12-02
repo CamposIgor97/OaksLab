@@ -41,7 +41,7 @@ class BotEngine:
         self.clock = clock
         self.api = GameApi(self._send)
         self._current: Task | None = None
-        self._last_sender: tuple[Task, float] | None = None
+        self._recent: list[tuple[Task, str, float]] = []   # (tarefa, tipo enviado, quando)
 
     async def run(self) -> None:
         while True:
@@ -70,6 +70,7 @@ class BotEngine:
             now=now, server_ms=self.host.state.server_now_ms(), log=self.host._log,
             ranking=list(getattr(self.host, "ranking", None) or []),
             ranking_age_s=self.host.ranking_age_s() if hasattr(self.host, "ranking_age_s") else 0.0,
+            field=getattr(self.host, "field", None),
         )
         for task in self.tasks:
             if not task.enabled(cfg) or now < task.retry_at:
@@ -86,18 +87,30 @@ class BotEngine:
     async def _send(self, msg: dict) -> bool:
         ok = await self.host.send(msg)
         if ok and self._current is not None:
-            self._last_sender = (self._current, self.clock())
+            now = self.clock()
+            self._recent = [r for r in self._recent if now - r[2] <= self.ERROR_WINDOW_S]
+            self._recent.append((self._current, str(msg.get("t") or ""), now))
         return ok
 
     # ---- respostas do jogo (chamadas pela instância) ----
     def on_server_error(self, chave: str, texto: str) -> None:
-        if not self._last_sender:
-            return
-        task, sent_at = self._last_sender
+        """Culpa a tarefa certa: a que enviou uma ação do mesmo grupo da chave do erro
+        (shop.* → shop.buy, prey.* → prey.roletar...). Sem grupo que bata, só culpa alguém
+        se uma única tarefa enviou na janela; senão cada uma espera a própria confirmação."""
         now = self.clock()
-        if now - sent_at <= self.ERROR_WINDOW_S:
-            task.on_error(chave, texto, now)
-            self._last_sender = None
+        recent = [r for r in self._recent if now - r[2] <= self.ERROR_WINDOW_S]
+        if not recent:
+            return
+        group = (chave or "").split(".", 1)[0]
+        same_group = [r for r in recent if group and r[1].split(".", 1)[0] == group]
+        if same_group:
+            task = same_group[-1][0]
+        elif len({id(r[0]) for r in recent}) == 1:
+            task = recent[-1][0]
+        else:
+            return
+        task.on_error(chave, texto, now)
+        self._recent = [r for r in recent if r[0] is not task]
 
     def on_battle_events(self, events: list[dict]) -> None:
         for task in self.tasks:
