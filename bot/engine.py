@@ -58,9 +58,15 @@ class BotEngine:
 
     def active(self) -> bool:
         h = self.host
-        return h.is_online() and h.cfg.actions_enabled and h.state.welcomed
+        return h.is_online() and h.cfg.actions_enabled and h.state.welcomed and not self.blocked_reason()
+
+    def blocked_reason(self) -> str | None:
+        return getattr(self.host, "action_block_reason", lambda: None)()
 
     async def tick(self) -> None:
+        h = self.host
+        if h.is_online() and h.cfg.actions_enabled and h.state.welcomed and hasattr(h, "recover_access"):
+            await h.recover_access()
         cfg = (self.host.effective_config() if hasattr(self.host, "effective_config")
                else self.host.cfg)
         for task in self.tasks:
@@ -156,7 +162,10 @@ class BotEngine:
 
     def statuses(self) -> list[dict]:
         cfg = self.host.cfg
+        blocked = self.blocked_reason() if cfg.actions_enabled else None
         return [
-            {"key": t.key, "label": t.label, "status": t.status, "enabled": t.enabled(cfg)}
+            {"key": t.key, "label": t.label,
+             "status": f"acesso interrompido: {blocked}" if blocked and t.enabled(cfg) else t.status,
+             "enabled": t.enabled(cfg)}
             for t in self.tasks
         ]

@@ -21,6 +21,26 @@ def test_old_configs_keep_the_protocol_baseline():
     assert cfg.access.hidden_tab == "pause"
 
 
+def test_halted_access_stops_task_retries_and_exposes_the_real_reason():
+    from ui.economy import economy_text
+    engine, host, clock, task = p4.setup()
+    reason = "hunt.select: outcome unknown"
+    host.action_block_reason = lambda: reason
+    engine.on_battle_events([p4.spawn(1, 46, "Paras"), p4.death(1, "Paras")])
+    p4.tick(engine, clock)
+    p4.tick(engine, clock)
+    assert not p4.throws(host)
+    assert reason in next(row for row in engine.statuses() if row["key"] == "capture")["status"]
+    text = economy_text({"access": {"halted": reason, "halted_action": "hunt.select", "recoverable": True}})
+    assert "AÇÕES BLOQUEADAS" in text and "hunt.select" in text
+    async def recover():
+        nonlocal reason
+        reason = None
+    host.recover_access = recover
+    p4.tick(engine, clock)
+    assert p4.throws(host) == [(4, 1)]
+
+
 def test_ui_observer_ignores_malformed_battle_payloads():
     ui = PokeIdleUI(None, GameState)
     ui.expected = {"t": "ball.throw", "ballId": 1, "slot": 1}

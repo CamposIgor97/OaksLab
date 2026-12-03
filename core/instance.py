@@ -253,6 +253,19 @@ class Instance:
     def is_online(self) -> bool:
         return self.session is not None and self.status == Status.ONLINE
 
+    def action_block_reason(self) -> str | None:
+        controller = getattr(self.session, "interactions", None)
+        return getattr(controller, "halted", None)
+
+    async def recover_access(self) -> None:
+        session = self.session
+        if not self.action_block_reason() or session is None:
+            return
+        result = await session.recover()
+        if self.session is session and result is not None:
+            self._log(f"acesso: navegação reconciliada com o estado atual ({result.value}); ações liberadas")
+            self._request_snapshot(force=True)
+
     async def set_zoom(self, percent: int) -> None:
         self._zoom_percent = max(50, min(200, int(percent)))
         if self.session is not None:
@@ -651,7 +664,9 @@ class Instance:
     def _access_snapshot(self) -> dict:
         controller = getattr(self.session, "interactions", None)
         return {"mode": self.cfg.access.mode, "pending": getattr(controller, "pending", None),
-                "halted": getattr(controller, "halted", None)}
+                "halted": getattr(controller, "halted", None),
+                "halted_action": getattr(controller, "halted_action", None),
+                "recoverable": getattr(controller, "can_reconcile", False)}
 
     def _save_observation(self, force: bool = False) -> None:
         now = time.monotonic()

@@ -55,7 +55,7 @@ class BehaviorRecorder:
                 value = data.get(key)
                 if type(value) in (float, int) and math.isfinite(value) and 0 <= value <= 86400000:
                     row[key] = value
-            if data.get("outcome") in ("success", "failure", "unknown"):
+            if data.get("outcome") in ("success", "failure", "unknown", "replan"):
                 row["outcome"] = data["outcome"]
             output = self._file
         output.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")

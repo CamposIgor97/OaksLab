@@ -180,6 +180,11 @@ class BrowserSession:
             if self.page is None or not self._can_act() or not valid():
                 return {"ok": False, "erro": "navegador fechado ou ação cancelada"}
             if self.access.mode == "browser":
+                # Keep the original observer/plan intact until a late navigation
+                # result is reconciled. Building another plan resets its evidence.
+                await self.recover()
+                if self.interactions.halted:
+                    return {"ok": False, "erro": self.interactions.halted}
                 for _ in range(64):
                     if msg["t"] == "auto.set" and not self.ui.automation_changes(msg):
                         return {"ok": True}
@@ -206,6 +211,11 @@ class BrowserSession:
             if result.get("ok"):
                 self._last_message = dict(msg)
             return result
+
+    async def recover(self):
+        if self.interactions is not None:
+            return await self.interactions.recover(self._can_act)
+        return None
 
     async def hook_ready(self) -> bool:
         if self.page is None:

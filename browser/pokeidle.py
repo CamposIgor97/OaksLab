@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Callable
 
 from browser.interaction import ActionPlan, InputStep, Outcome
@@ -33,6 +34,8 @@ class PokeIdleUI:
         self.reply = False
         self.generations: dict[int, int] = {}
         self.world_generation = 0
+        self.state_revision = 0
+        self.state_seen_at = 0.0
 
     def observe(self, direction: str, raw: str | bytes) -> None:
         if not isinstance(raw, str):
@@ -43,6 +46,10 @@ class PokeIdleUI:
             return
         if not isinstance(msg, dict):
             return
+        if (direction == "in" and msg.get("t") in ("welcome", "estado")
+                and isinstance(msg.get("estado"), dict) and msg["estado"]):
+            self.state_revision += 1
+            self.state_seen_at = time.monotonic()
         battle_events = msg.get("ev")
         battle_events = battle_events if isinstance(battle_events, list) else []
         if direction == "in" and msg.get("t") == "batalha":
@@ -73,6 +80,21 @@ class PokeIdleUI:
     async def absent(self, selector: str) -> bool:
         return not await self.visible(selector)
 
+    async def known_location(self) -> bool:
+        """Cross-check merged server state with the public client's location HUD."""
+        from bot.modes import busy_elsewhere
+        s = self.state()
+        if not s.welcomed or busy_elsewhere(s) or s.eu.get("torre"):
+            return False
+        if s.in_center:
+            return await self.visible("#centro-barra") and await self.visible("#centro-curar")
+        hunt = s.hunt(s.hunt_slug)
+        name = str((hunt or {}).get("nome") or "").strip().casefold()
+        if not name or not await self.visible("#hud-hunt"):
+            return False
+        text = (await self.page.locator("#hud-hunt").inner_text()).strip().casefold()
+        return text == name or text.startswith(name + " ")
+
     def close_modal(self):
         return InputStep("#modal-fechar", ActionKind.MENU,
                          skip=lambda: self.absent("#modal:not(.hidden)"), commits=False)
@@ -99,6 +121,7 @@ class PokeIdleUI:
         t = msg["t"]
         steps = []
         predicate = None
+        reconcile = None
 
         if t == "ball.throw":
             sprite = BALL_SPRITES.get(msg["ballId"])
@@ -127,11 +150,29 @@ class PokeIdleUI:
                 raise ValueError("hunt no longer exists")
             region = token(hunt.get("regiao") or hunt.get("area") or "kanto")
             target = f'#mapa-tela .marcador[data-slug="{token(msg["slug"])}"]'
+            revision_before_click = self.state_revision
+            async def before_navigation():
+                nonlocal revision_before_click
+                revision_before_click = self.state_revision
+                return True
             steps = [*self.menu("mapa"), InputStep(f'#f-regiao [data-regiao="{region}"]', ActionKind.MENU, commits=False),
                      InputStep('#mapa-modo [data-modo="mapa"]', ActionKind.MENU, commits=False),
-                     InputStep("#f-mapa", ActionKind.MENU, "text", "", commits=False), InputStep(target)]
+                     InputStep("#f-mapa", ActionKind.MENU, "text", "", commits=False),
+                     InputStep(target, ensure=before_navigation)]
             async def predicate():
                 return self.state().hunt_slug == msg["slug"] and not self.state().in_center and await self.absent("#modal:not(.hidden)")
+            async def reconcile():
+                # A client-side combat lock can swallow the click without sending
+                # hunt.select or an error. A delayed reply can also miss the deadline.
+                # Only this free navigation action may recover from fresh, matching
+                # state and UI. The mode task retains its normal retry backoff.
+                if (self.state_revision <= revision_before_click
+                        or time.monotonic() - self.state_seen_at > 5
+                        or not await self.known_location()):
+                    return Outcome.UNKNOWN
+                if self.state().hunt_slug == msg["slug"] and not self.state().in_center:
+                    return Outcome.SUCCESS
+                return Outcome.REPLAN
         elif t == "centro.ir":
             steps = [self.close_modal(), InputStep("#ir-centro")]
             async def predicate():
@@ -256,4 +297,4 @@ class PokeIdleUI:
         # This observed community invitation only hides on close; it sends no game action.
         steps.insert(0, InputStep("#discord-popup-fechar", ActionKind.MENU,
                                   skip=lambda: self.absent("#discord-popup:not(.hidden)"), commits=False))
-        return ActionPlan(t, json.dumps(msg, sort_keys=True), steps, outcome, valid)
+        return ActionPlan(t, json.dumps(msg, sort_keys=True), steps, outcome, valid, reconcile)

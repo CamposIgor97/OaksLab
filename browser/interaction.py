@@ -22,6 +22,7 @@ class Outcome(StrEnum):
     SUCCESS = "success"
     FAILURE = "failure"
     UNKNOWN = "unknown"
+    REPLAN = "replan"
 
 
 class ActionStopped(Exception):
@@ -55,6 +56,9 @@ class ActionPlan:
     steps: list[InputStep]
     outcome: Probe
     valid: Guard = lambda: True
+    # Observe-only recovery, explicitly supplied for safe navigation. Never replay
+    # an input here; consumed items still require their original confirmation.
+    reconcile: Probe | None = None
 
 
 @dataclass(frozen=True)
@@ -172,9 +176,50 @@ class InteractionController:
         self._lock = asyncio.Lock()
         self.pending: str | None = None
         self.halted: str | None = None
+        self._halted_plan: ActionPlan | None = None
         self._last_key: str | None = None
         self._burst = 0
         self.before_input = before_input
+
+    @property
+    def halted_action(self) -> str | None:
+        return self._halted_plan.name if self._halted_plan else None
+
+    @property
+    def can_reconcile(self) -> bool:
+        return bool(self._halted_plan and self._halted_plan.reconcile)
+
+    def _halt(self, plan: ActionPlan, reason: str) -> None:
+        self._halted_plan = plan
+        self.halted = f"{plan.name}: {reason}"
+
+    async def _reconcile(self, plan: ActionPlan, active: Guard) -> Outcome:
+        if plan.reconcile is None:
+            return Outcome.UNKNOWN
+        try:
+            async with asyncio.timeout(self.config.ready_timeout_ms / 1000):
+                await self.input.check(active)
+                result = await plan.reconcile()
+                await self.input.check(active)
+                if result in (Outcome.SUCCESS, Outcome.FAILURE, Outcome.REPLAN):
+                    return result
+        except (TimeoutError, ActionStopped, BrowserError):
+            pass
+        return Outcome.UNKNOWN
+
+    async def recover(self, active: Guard = lambda: True) -> Outcome | None:
+        """Reconcile a late navigation result without sending another input."""
+        async with self._lock:
+            if not self.halted or not self.can_reconcile:
+                return None
+            plan = self._halted_plan
+            outcome = await self._reconcile(plan, active)
+            if outcome == Outcome.UNKNOWN:
+                return None
+            self.halted = None
+            self._halted_plan = None
+            self.emit({"event": "outcome", "action": plan.name, "outcome": outcome.value})
+            return outcome
 
     async def execute(self, plan: ActionPlan, active: Guard = lambda: True) -> ActionResult:
         async with self._lock:
@@ -216,9 +261,11 @@ class InteractionController:
                         outcome = Outcome.UNKNOWN
                         break
                     await self.sleep(0.05)
+                if outcome == Outcome.UNKNOWN:
+                    outcome = await self._reconcile(plan, active)
                 self.emit({"event": "outcome", "action": plan.name, "outcome": outcome.value})
                 if outcome == Outcome.UNKNOWN:
-                    self.halted = "outcome unknown; inspect the game and reopen the account"
+                    self._halt(plan, "outcome unknown; inspect the game and reopen the account")
                 if outcome == Outcome.SUCCESS:
                     await self.sleep(self.timing.delay_ms(ActionKind.RESULT) / 1000)
                     self._last_key = plan.key
@@ -228,12 +275,12 @@ class InteractionController:
                 return ActionResult(outcome == Outcome.SUCCESS, outcome.value, self.input.dispatched)
             except asyncio.CancelledError:
                 if self.input.dispatched:
-                    self.halted = "cancelled after input; inspect before reopening"
+                    self._halt(plan, "cancelled after input; inspect before reopening")
                 raise
             except (ActionStopped, BrowserError) as exc:
                 reason = str(exc).splitlines()[0]
                 if self.input.dispatched:
-                    self.halted = "interrupted after input; inspect the game and reopen the account"
+                    self._halt(plan, "interrupted after input; inspect the game and reopen the account")
                 self.emit({"event": "stopped", "action": plan.name, "reason": type(exc).__name__})
                 return ActionResult(False, self.halted or reason, self.input.dispatched)
             finally:

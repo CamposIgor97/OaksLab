@@ -3,11 +3,18 @@ from ui.formatting import num
 
 
 def economy_text(snapshot: dict) -> str:
+    access = snapshot.get("access") or {}
+    warning = ""
+    if access.get("halted"):
+        action = access.get("halted_action") or "ação"
+        next_step = ("aguardando estado atualizado para recuperar" if access.get("recoverable")
+                     else "inspecione o jogo; pare e inicie a conta")
+        warning = f"AÇÕES BLOQUEADAS · {action} sem confirmação · {next_step}\n"
     e = snapshot.get("economy") or {}
     if e.get("start_gold") is None:
-        return "Economia: aguardando o saldo da conta"
+        return warning + "Economia: aguardando o saldo da conta"
     profit = num(e.get("operating_profit")) if not e.get("unpriced_uses") else "indeterminado"
-    return (f"Capturas {num(e.get('captures'))}/{num(e.get('balls_used'))} arremessos · "
+    return (warning + f"Capturas {num(e.get('captures'))}/{num(e.get('balls_used'))} arremessos · "
             f"Loot {num(e.get('gross_gold'))} · Compras {num(e.get('purchase_gold'))} · "
             f"Consumo est. {num(e.get('consumable_gold'))} · Lucro est. {profit} · "
             f"Δ saldo {num(e.get('cash_change'))}")
@@ -38,5 +45,8 @@ def economy_detail(snapshot: dict) -> str:
         lines.append(f"{rule['name']}: {rule['have']} em estoque; abaixo de {rule['below']} → {rule['target']}")
     access = snapshot.get("access") or {}
     if access.get("halted"):
-        lines.append("Acesso interrompido: resultado incerto. Inspecione o jogo e reabra a conta.")
+        lines.append(f"Acesso interrompido: {access['halted']}")
+        lines.append("Navegação: aguardando estado atualizado e confirmação visual para recuperar."
+                     if access.get("recoverable") else
+                     "Inspecione o jogo e reabra a conta; um consumo incerto nunca é repetido automaticamente.")
     return "\n".join(lines)

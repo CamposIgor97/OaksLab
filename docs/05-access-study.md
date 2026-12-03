@@ -84,7 +84,7 @@ Os seletores vieram do cliente público citado em [04-protocolo-websocket.md](04
 | --- | --- |
 | Captura | `#caidos-bolas`, `.caido[data-slot]`; evento `bola` do slot e desaparecimento do corpo |
 | Ativo | Nome em `#time .poke-linha[data-id]`; `activeId` e classe `.ativo` |
-| Hunt | Menu Mapa, região e marcador por `data-slug`; hunt no estado e menu fechado |
+| Hunt | Menu Mapa, região e marcador por `data-slug`; hunt no estado e menu fechado; timeout pode ser reconciliado pelo estado recente e HUD |
 | Centro | `#ir-centro`, `#centro-curar`; estado/evento e painel visível |
 | Passe | Menu Passe, `#ps-resgatar`; resposta de resgate e botão atualizado |
 | Prey | Mochila → Prey, primeira cartela grátis; roleta/escolha e cartela atualizada |
@@ -94,7 +94,9 @@ Os seletores vieram do cliente público citado em [04-protocolo-websocket.md](04
 
 A interface de HP aceita 10%, 20%, … 100%; valores intermediários são recusados no modo browser. IDs desconhecidos, controles ausentes, filtros do Mapa que escondam o alvo ou layouts diferentes falham sem substituir o transporte por envio direto. O adapter atual usa a interface desktop. Captura e compras no Market foram exercitadas em uma conta autenticada no cliente v1.510.10 em 02/12/2026; as outras rotas têm validação local. Responsividade móvel continua sem validação.
 
-Há no máximo três tentativas de prontidão, configuráveis, antes de qualquer entrada. Abrir menus e preencher quantidades não conta como enviar uma compra. Depois de uma entrada que submete uma ação, um timeout é ambíguo: a sequência **para** até a conta ser reaberta após inspeção. Não repete compras/arremessos sem saber o resultado. Recusas confirmadas continuam usando o recuo das tarefas. As respostas que chegam durante a entrada ficam guardadas até a tarefa registrar sua ação pendente, evitando perder confirmações rápidas. Corpos conservam o horário de observação mesmo quando a entrega ao motor foi adiada.
+Há no máximo três tentativas de prontidão, configuráveis, antes de qualquer entrada. Abrir menus e preencher quantidades não conta como enviar uma compra. Depois de uma entrada que submete uma ação, um timeout é ambíguo: a sequência **para**. Não repete compras/arremessos sem saber o resultado; esses casos continuam exigindo inspeção e reabertura da conta. Recusas confirmadas continuam usando o recuo das tarefas. As respostas que chegam durante a entrada ficam guardadas até a tarefa registrar sua ação pendente, evitando perder confirmações rápidas. Corpos conservam o horário de observação mesmo quando a entrega ao motor foi adiada.
+
+**Recuperação de troca de hunt:** o cliente pode recusar o clique localmente quando a trava de combate volta, sem enviar pedido nem erro. Só `hunt.select`, uma navegação sem consumo, tem reconciliação automática: exige uma atualização do servidor posterior ao clique, recebida nos últimos 5 segundos, e localização compatível no HUD (ou controles do Centro). Se a hunt pedida já está ativa, confirma; se outra localização conhecida permanece ativa, libera as outras tarefas e o modo tenta novamente com seu recuo normal. Sem essas evidências, mantém a pausa e verifica respostas tardias sem reenviar cliques. A observação original não é apagada por tarefas bloqueadas. O Deck/cartão exibe **AÇÕES BLOQUEADAS**, a ação responsável e a recuperação esperada; o motor suspende tentativas enquanto o bloqueio existir, evitando uma linha de erro a cada tique.
 
 ## Captura, reposição e economia
 
