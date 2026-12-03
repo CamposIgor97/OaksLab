@@ -186,6 +186,15 @@ bola e o início do próximo input de bola, além do limitador geral. O alvo e a
 pausa são conferidos novamente após essa espera. Resultado desconhecido mantém
 o bloqueio de acesso; a mudança de agendamento não autoriza repetir a bola.
 
+Se o nó do corpo desaparecer na checagem final do clique, o erro pode ocorrer
+antes de qualquer input. Essa falha só é tratada como não enviada quando o
+erro de nó desconectado inclui o trace do Playwright e ele ainda não chegou
+à etapa de input. O alvo pode então ser reavaliado no próximo plano. Trace
+ausente, timeout, input já iniciado ou uma etapa anterior enviada continuam
+bloqueando ações incertas. `access.last_failure.submitted` distingue esses
+casos no diagnóstico, sem registrar texto da página. Essa condição foi
+reproduzida com zero cliques e zero mensagens enviadas na fixture local.
+
 A API inclui `capture.targets_seen` e `capture.expired_unattempted`, além da fila
 e dos resultados pendentes. O segundo contador registra corpos acompanhados que
 expiraram sem uma tentativa confirmada pela camada de acesso; não conta corpos

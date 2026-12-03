@@ -33,6 +33,27 @@ class TargetReplaced(ActionStopped):
     """A UI refresh removed the pinned node before submitting an action."""
 
 
+def _click_rejected_before_input(exc: BrowserError) -> bool:
+    """Recognize only a detached-node error whose trace proves pre-input failure.
+
+    Playwright logs 'performing click action' before issuing pointer input.
+    A detach message alone is insufficient: it can also follow an earlier input
+    attempt. Missing/unrecognized traces and all timeouts remain ambiguous.
+    """
+    message, separator, trace = str(exc).partition("\nCall log:\n")
+    if not separator or message != "ElementHandle.click: Element is not attached to the DOM":
+        return False
+    stages = [line.lstrip(" -") for line in trace.splitlines() if line.strip()]
+    attempts = ("attempting click action", "retrying click action")
+    preflight = (*attempts, "waiting for element to be ", "element is visible",
+                 "element is not visible", "element is not enabled", "element is not stable",
+                 "scrolling into view if needed", "done scrolling")
+    return (any(line.startswith(attempts) for line in stages)
+            and all(line.startswith(preflight)
+                    or (line.startswith("waiting ") and line.endswith("ms") and line[8:-2].isdigit())
+                    for line in stages))
+
+
 @dataclass
 class InputStep:
     selector: str
@@ -153,6 +174,7 @@ class BrowserInput:
                 raise TargetReplaced("target replaced before input")
             # From this point a timeout/cancellation may have occurred after input.
             # The controller will stop instead of blindly duplicating it.
+            previously_dispatched = self.dispatched
             self.dispatched = self.dispatched or step.commits
             self.emit({"event": "dispatch", "action_type": step.kind.value,
                        "reaction_ms": (self.clock() - ready_at) * 1000})
@@ -160,7 +182,14 @@ class BrowserInput:
                 try:
                     await handle.click(position=point, delay=sample.hold_ms,
                                        timeout=self.config.ready_timeout_ms)
-                except BaseException:
+                except BaseException as exc:
+                    if isinstance(exc, BrowserError) and _click_rejected_before_input(exc):
+                        # The final click repeats actionability checks. A corpse
+                        # can disappear there after our last validity check,
+                        # before any pointer input. Do not invent a submission
+                        # or release a mouse button we never pressed.
+                        self.dispatched = previously_dispatched
+                        raise TargetReplaced("target detached before click input") from exc
                     await self.page.mouse.up()
                     raise
             elif step.method == "press":
@@ -226,7 +255,8 @@ class InteractionController:
     def _record_failure(self, plan: ActionPlan, exc: Exception, stage: str) -> None:
         # Code-owned selector and exception class only; no page text/traffic.
         self.last_failure = {"at": time.time(), "action": plan.name, "stage": stage,
-                             "selector": self.current_step, "reason": type(exc).__name__}
+                             "selector": self.current_step, "reason": type(exc).__name__,
+                             "submitted": self.input.dispatched}
         self.emit({"event": "stopped", **self.last_failure})
 
     async def _cleanup(self, plan: ActionPlan, active: Guard) -> None:
