@@ -190,10 +190,21 @@ Se o nó do corpo desaparecer na checagem final do clique, o erro pode ocorrer
 antes de qualquer input. Essa falha só é tratada como não enviada quando o
 erro de nó desconectado inclui o trace do Playwright e ele ainda não chegou
 à etapa de input. O alvo pode então ser reavaliado no próximo plano. Trace
-ausente, timeout, input já iniciado ou uma etapa anterior enviada continuam
-bloqueando ações incertas. `access.last_failure.submitted` distingue esses
+ausente, fase desconhecida, input já iniciado ou uma etapa anterior enviada
+continuam bloqueando ações incertas. Um timeout também pode ser anterior ao
+input: se um menu cobrir o corpo na última checagem, o trace precisa conter
+somente as etapas conhecidas de preparação. Repetições compactadas do trace
+são verificadas; qualquer etapa de input ou requisição observada impede essa
+classificação. O próximo plano revalida o alvo e fecha menus pelo fluxo normal,
+sem repetir uma bola enviada. `access.last_failure.submitted` distingue esses
 casos no diagnóstico, sem registrar texto da página. Essa condição foi
 reproduzida com zero cliques e zero mensagens enviadas na fixture local.
+
+`access.last_failure.click_phase` registra somente a classificação
+`pre_input`, `input_started`, `submission_observed` ou `unknown`; nunca o
+texto do trace, que pode conter texto da página. `access.capture_evidence`
+mostra a quantidade de requisições do slot e se houve requisição/recibo
+correspondente. Esses dados permitem diagnosticar o bloqueio pela API local.
 
 A API inclui `capture.targets_seen` e `capture.expired_unattempted`, além da fila
 e dos resultados pendentes. O segundo contador registra corpos acompanhados que

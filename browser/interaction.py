@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -33,25 +34,37 @@ class TargetReplaced(ActionStopped):
     """A UI refresh removed the pinned node before submitting an action."""
 
 
-def _click_rejected_before_input(exc: BrowserError) -> bool:
-    """Recognize only a detached-node error whose trace proves pre-input failure.
+def _click_failure_phase(exc: BrowserError) -> str:
+    """Classify a click error without keeping page text from its call log.
 
     Playwright logs 'performing click action' before issuing pointer input.
-    A detach message alone is insufficient: it can also follow an earlier input
-    attempt. Missing/unrecognized traces and all timeouts remain ambiguous.
+    Both detachment and timeout can happen before input or after it. Only a
+    complete, recognized preflight trace proves that no input was attempted.
+    Missing/unrecognized traces remain ambiguous, including on future versions.
     """
     message, separator, trace = str(exc).partition("\nCall log:\n")
-    if not separator or message != "ElementHandle.click: Element is not attached to the DOM":
-        return False
-    stages = [line.lstrip(" -") for line in trace.splitlines() if line.strip()]
+    if not separator:
+        return "unknown"
+    stages = [re.sub(r"^\d+ × ", "", line.lstrip(" -"))
+              for line in trace.splitlines() if line.strip()]
+    if any(line in ("performing click action", "click action done") for line in stages):
+        return "input_started"
+    if (message != "ElementHandle.click: Element is not attached to the DOM"
+            and not (isinstance(exc, BrowserTimeout)
+                     and re.fullmatch(r"ElementHandle\.click: Timeout \d+(?:\.\d+)?ms exceeded\.", message))):
+        return "unknown"
     attempts = ("attempting click action", "retrying click action")
-    preflight = (*attempts, "waiting for element to be ", "element is visible",
+    preflight = (*attempts, "waiting for element to be visible, enabled and stable",
+                 "waiting for element to be visible and stable",
+                 "element is visible, enabled and stable", "element is visible and stable",
                  "element is not visible", "element is not enabled", "element is not stable",
+                 "element is inert", "element is outside of the viewport",
                  "scrolling into view if needed", "done scrolling")
-    return (any(line.startswith(attempts) for line in stages)
-            and all(line.startswith(preflight)
-                    or (line.startswith("waiting ") and line.endswith("ms") and line[8:-2].isdigit())
-                    for line in stages))
+    before_input = (any(line in attempts for line in stages)
+                    and all(line in preflight or re.fullmatch(r"waiting \d+ms", line)
+                            or (line.startswith("<") and line.endswith(" intercepts pointer events"))
+                            for line in stages))
+    return "pre_input" if before_input else "unknown"
 
 
 @dataclass
@@ -71,6 +84,8 @@ class InputStep:
     # Dismissing a blocking menu remains safe if the selected corpse expires or
     # combat locks again. The session/pause/visibility guard still applies.
     requires_plan: bool = True
+    # Observed server-bound submissions veto any claim that input did not occur.
+    submission_observed: Guard = lambda: False
 
     def __post_init__(self):
         if self.commits and not self.requires_plan:
@@ -113,6 +128,7 @@ class BrowserInput:
         self.emit, self.sleep, self.clock = emit, sleep, clock
         self.position: tuple[float, float] | None = None
         self.dispatched = False
+        self.failure_phase: str | None = None
 
     async def check(self, valid: Guard) -> None:
         if not valid() or self.page.is_closed():
@@ -135,6 +151,7 @@ class BrowserInput:
         self.position = (x, y)
 
     async def perform(self, step: InputStep, valid: Guard, context: TimingContext, before_input=None) -> bool:
+        self.failure_phase = None
         await self.check(valid)
         if step.skip and await step.skip():
             return False
@@ -183,12 +200,18 @@ class BrowserInput:
                     await handle.click(position=point, delay=sample.hold_ms,
                                        timeout=self.config.ready_timeout_ms)
                 except BaseException as exc:
-                    if isinstance(exc, BrowserError) and _click_rejected_before_input(exc):
+                    if isinstance(exc, BrowserError):
+                        self.failure_phase = _click_failure_phase(exc)
+                        if step.submission_observed():
+                            self.failure_phase = "submission_observed"
+                    if self.failure_phase == "pre_input":
                         # The final click repeats actionability checks. A corpse
                         # can disappear there after our last validity check,
                         # before any pointer input. Do not invent a submission
                         # or release a mouse button we never pressed.
                         self.dispatched = previously_dispatched
+                        if isinstance(exc, BrowserTimeout):
+                            raise ActionStopped("target blocked before click input; replan") from exc
                         raise TargetReplaced("target detached before click input") from exc
                     await self.page.mouse.up()
                     raise
@@ -256,7 +279,8 @@ class InteractionController:
         # Code-owned selector and exception class only; no page text/traffic.
         self.last_failure = {"at": time.time(), "action": plan.name, "stage": stage,
                              "selector": self.current_step, "reason": type(exc).__name__,
-                             "submitted": self.input.dispatched}
+                             "submitted": self.input.dispatched,
+                             "click_phase": self.input.failure_phase}
         self.emit({"event": "stopped", **self.last_failure})
 
     async def _cleanup(self, plan: ActionPlan, active: Guard) -> None:

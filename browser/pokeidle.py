@@ -195,7 +195,8 @@ class PokeIdleUI:
                 return await self.visible(ball + ".on")
             steps = [self.close_modal(), InputStep(ball, ActionKind.MENU,
                          skip=lambda: self.visible(ball + ".on"), commits=False),
-                     InputStep(corpse, ensure=before_throw)]
+                     InputStep(corpse, ensure=before_throw,
+                               submission_observed=lambda: self.sent or self.capture_requests > 0)]
             async def predicate():
                 if not self.sent or self.capture_requests != 1 or self.capture_receipt is None:
                     return False

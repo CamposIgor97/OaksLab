@@ -708,6 +708,12 @@ class Instance:
 
     def _access_snapshot(self) -> dict:
         controller = getattr(self.session, "interactions", None)
+        ui = getattr(self.session, "ui", None)
+        capture_evidence = None
+        if (getattr(ui, "expected", None) or {}).get("t") == "ball.throw":
+            capture_evidence = {"requests": ui.capture_requests,
+                                "matching_request": ui.sent,
+                                "matching_receipt": ui.capture_receipt is not None}
         started = getattr(controller, "pending_started_at", None)
         return {"mode": self.cfg.access.mode, "pending": getattr(controller, "pending", None),
                 "pending_seconds": round(max(0, time.time() - started), 1) if started else None,
@@ -716,6 +722,7 @@ class Instance:
                 "last_failure": getattr(controller, "last_failure", None),
                 "halted": getattr(controller, "halted", None),
                 "halted_action": getattr(controller, "halted_action", None),
+                "capture_evidence": capture_evidence,
                 "recoverable": getattr(controller, "can_reconcile", False)}
 
     def _save_observation(self, force: bool = False) -> None:
