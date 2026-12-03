@@ -11,6 +11,7 @@ import logging
 import time
 from enum import Enum
 from typing import Callable, Protocol
+from types import SimpleNamespace
 
 from playwright.async_api import Playwright
 
@@ -25,6 +26,10 @@ from core.actions import ActionRejected, RateLimiter, check_allowed
 from core.config import AppConfig, InstanceConfig
 from core.recorder import TrafficRecorder
 from core.session_stats import SessionStats
+from core.economy import SessionEconomy
+from core.hunt_economy import HuntEconomy
+from bot.restock import adaptive_demands
+from core.fileio import write_text_atomic
 from core.state import GameState
 from game.catalog import ITEM_DB, ShopEntry, build_shop
 from game.species import SPECIES_DB
@@ -88,6 +93,9 @@ class Instance:
         self.status_detail = ""
         self.state = GameState()
         self.stats = SessionStats()
+        self.economy = SessionEconomy(self._replacement_price)
+        self._economy_saved_at = 0.0
+        self._demand_cache = None
         self.limiter = RateLimiter(cfg.actions_per_second, cfg.actions_burst)
         self.recorder: TrafficRecorder | None = None
         self.session: BrowserSession | None = None
@@ -98,10 +106,12 @@ class Instance:
         self._tasks: set[asyncio.Task] = set()
         self._background: set[asyncio.Task] = set()
         self._lock = asyncio.Lock()
+        self._send_lock = asyncio.Lock()
         self._shop_cache: tuple[int, list[ShopEntry]] | None = None
         self.engine = BotEngine(self, default_tasks(spend_path=paths.MEASURE_DIR / f"{cfg.id}.spend.json"))
         # fase 3: medição real por hunt × pokemon e ranking de hunts
         self.meter = HuntMeter(paths.MEASURE_DIR / f"{cfg.id}.json", price_of=_npc_price)
+        self.hunt_economy = HuntEconomy(paths.MEASURE_DIR / f"{cfg.id}.hunts.json", self._replacement_price)
         self.planner = Planner()
         self.ranking: list[Choice] = []
         self.ranking_metric = "xp"
@@ -127,6 +137,8 @@ class Instance:
             return
         self.state = GameState()
         self.stats = SessionStats()
+        self.economy = SessionEconomy(self._replacement_price)
+        self._economy_saved_at = 0.0
         self.stats.reset()
         self.meter.pause()
         self._started_at = time.time()
@@ -141,6 +153,13 @@ class Instance:
             on_browser_window=lambda hwnd: getattr(
                 self.listener, "on_browser_window", lambda *_args: None
             )(self.id, hwnd),
+            access=self.cfg.access,
+            state=lambda: self.state,
+            can_act=lambda: (self.session is session and self.is_online() and self.cfg.actions_enabled
+                             and self.state.welcomed and self.cfg.access == session.access),
+            before_input=self.limiter.acquire,
+            behavior_folder=paths.recordings_dir(self.id) / "behavior",
+            behavior_mode=lambda: "manual" if not self.cfg.actions_enabled else self.cfg.access.mode,
         )
         self.session = session
         self._set_status(Status.STARTING)
@@ -190,6 +209,10 @@ class Instance:
             await asyncio.gather(*tasks, return_exceptions=True)
         self.meter.save(force=True)
         self.meter.pause()
+        self.hunt_economy.pause()
+        self.hunt_economy.save(force=True)
+        self.economy.tick()
+        self._save_observation(force=True)
         async with self._lock:
             if session is not None:
                 await self._close_session(session)
@@ -197,6 +220,7 @@ class Instance:
         if self.session is None:  # ninguém abriu de novo enquanto fechava
             self._set_status(status, detail)
             self._request_snapshot(force=True)
+            self._save_observation(force=True)
 
     @staticmethod
     async def _close_session(session: BrowserSession) -> None:
@@ -217,7 +241,11 @@ class Instance:
         """Troca a configuração com a conta rodando (vale a partir do próximo tique)."""
         if cfg.mode != self.cfg.mode:
             self._ranking_sig = None  # modo mudou: refaz o ranking no próximo ciclo
+        if cfg.access != self.cfg.access and self.session is not None:
+            self._log("acesso: configuração alterada; feche e reabra a conta para aplicar")
         self.cfg = cfg
+        if self.is_online():
+            self.hunt_economy.observe(self.state, self.cfg)
         self.limiter.rate = max(cfg.actions_per_second, 0.05)
         self.limiter.burst = max(cfg.actions_burst, 1)
         self._request_snapshot(force=True)
@@ -246,15 +274,60 @@ class Instance:
         except ActionRejected as exc:
             self._log(f"bloqueado: {exc}")
             return False
-        if self.session is None or self.status != Status.ONLINE:
-            self._log(f"não enviado (instância {self.status.value}): {msg.get('t')}")
-            return False
-        await self.limiter.acquire()
-        result = await self.session.send(msg)
-        if not result.get("ok"):
-            self._log(f"falhou {msg.get('t')}: {result.get('erro')}")
-            return False
-        return True
+        async with self._send_lock:
+            session, cfg = self.session, self.cfg
+            if session is None or not self.is_online() or not cfg.actions_enabled or not self.state.welcomed:
+                self._log(f"não enviado (instância {self.status.value}): {msg.get('t')}")
+                return False
+            capture = next((t for t in self.engine.tasks if t.key == "capture"), None)
+            corpse = capture.corpses.get(msg.get("slot")) if capture and msg["t"] == "ball.throw" else None
+            hunt = self.state.hunt_slug
+
+            def valid():
+                if self.session is not session or not self.is_online() or self.cfg is not cfg or not cfg.actions_enabled:
+                    return False
+                from bot.capture import game_auto_ball
+                from bot.modes import busy_elsewhere, hunt_switch_free
+                if msg["t"] in ("hunt.select", "team.active", "centro.ir"):
+                    if self.state.hunt_slug != hunt or busy_elsewhere(self.state):
+                        return False
+                    if msg["t"] == "hunt.select":
+                        target = self.state.hunt(msg["slug"])
+                        return bool(target and (self.state.level or 0) >= target.get("nivel", 0) and hunt_switch_free(self.state)[0])
+                    if msg["t"] == "team.active":
+                        from bot.planner import can_use_pokemon
+                        pokemon = self.state.pokemon(msg["pokemonId"])
+                        return bool(pokemon and pokemon.get("slot") is not None and can_use_pokemon(pokemon, self.state.level))
+                if msg["t"] == "shop.buy":
+                    if cfg.stock.adaptive.enabled and self.state.hunt_slug != hunt:
+                        return False
+                    stock = next(t for t in self.engine.tasks if t.key == "stock")
+                    orders, _ = stock.plan(self.shop(), self.effective_config().stock, self.state.balls,
+                        self.state.items, self.state.gold or 0, time.monotonic(), self.restock_demands(), mutate=False)
+                    return any(o.entry.kind == msg["kind"] and o.entry.id == msg["id"] and 0 < msg["qty"] <= o.qty for o in orders)
+                if msg["t"] != "ball.throw":
+                    return True
+                return (cfg.capture.enabled and (not cfg.capture.protect_profit or self.capture_affordable(msg["ballId"]))
+                        and corpse is not None and capture.corpses.get(msg["slot"]) is corpse
+                        and self.state.hunt_slug == hunt and self.state.balls.get(msg["ballId"], 0) > 0
+                        and not game_auto_ball(self.state) and not busy_elsewhere(self.state)
+                        and (corpse.expires is None or corpse.expires > time.monotonic())
+                        and capture.wanted(SimpleNamespace(cfg=cfg, state=self.state, now=time.monotonic()), corpse.species_id))
+
+            if cfg.access.mode != "browser":
+                await self.limiter.acquire()
+            if not valid():
+                return False
+            result = (await session.send(msg) if cfg.access.mode == "protocol"
+                      else await session.send(msg, valid=valid))
+            if not result.get("ok"):
+                self._log(f"falhou {msg.get('t')}: {result.get('erro')}")
+                # A server refusal still confirms that input was submitted. The
+                # engine delivers the buffered error after pending state is stored.
+                if result.get("submitted") and result.get("erro") == "failure":
+                    return True
+                return False
+            return True
 
     # ---------------- mensagens do jogo ----------------
     def _on_frame(self, session: BrowserSession, direction: str, payload: str | bytes) -> None:
@@ -288,6 +361,8 @@ class Instance:
                 self._location_changed()
         elif t == "batalha":
             events = msg.get("ev") or []
+            self.economy.on_events(events)
+            self.hunt_economy.on_events(events)
             self.stats.on_battle_events(events)
             self.meter.on_battle_events(events)
             self._notable_events(events)
@@ -299,6 +374,8 @@ class Instance:
             self.engine.on_message(msg)
 
     def _location_changed(self) -> None:
+        self.economy.observe_balance(self.state.gold)
+        self.hunt_economy.observe(self.state, self.cfg)
         self.stats.set_location(self.state.hunt_slug, self.state.in_center)
         self.meter.observe(self.state)
         self._request_snapshot()
@@ -371,11 +448,17 @@ class Instance:
         # em outro lugar), o estado guardado é velho e somaria horas sem abates.
         if self.status == Status.ONLINE and self.state.welcomed:
             self.stats.tick()
+            self.economy.tick()
+            self.hunt_economy.observe(self.state, self.cfg)
+            self.hunt_economy.save()
             self.meter.observe(self.state)
             self.meter.save()
         else:
             self.stats.pause()
             self.meter.pause()
+            self.economy.pause()
+            self.hunt_economy.pause()
+        self._save_observation()
         self._request_snapshot()
 
     # ---------------- ranking de hunts (fase 3) ----------------
@@ -456,6 +539,10 @@ class Instance:
             "knockouts": self.stats.total.knockouts,
             "xp_lost": self.stats.total.xp_lost,
             "actions_enabled": self.cfg.actions_enabled,
+            "economy": self.economy.snapshot(),
+            "hunt_economy": self.hunt_economy.snapshot(),
+            "restock": self._restock_snapshot(),
+            "access": self._access_snapshot(),
             "tasks": self.engine.statuses(),
             "mode": {
                 "mode": self.cfg.mode.mode,
@@ -481,6 +568,106 @@ class Instance:
             **{k: round(v) for k, v in rates.items()},
             "recording": self.recorder.path.name if self.recorder and self.recorder.path else None,
         }
+
+    def effective_config(self) -> InstanceConfig:
+        stock = self.cfg.stock
+        if not stock.protect_starting_gold:
+            return self.cfg
+        opening = self.economy.start_gold
+        floor = max(stock.gold_reserve, opening if opening is not None else self.state.gold or 0)
+        return self.cfg.model_copy(update={"stock": stock.model_copy(update={"gold_reserve": floor})})
+
+    def capture_affordable(self, ball_id: int) -> bool:
+        economy = self.economy.snapshot()
+        price = self._replacement_price("ball", ball_id)
+        profit = economy["operating_profit"]
+        if price is None or profit is None or economy["observation_gaps"]:
+            return False
+        healing_prices = []
+        auto = self.state.automation
+        if auto.get("autoPotion"):
+            for item_id in auto.get("potionIds") or []:
+                if self.state.items.get(int(item_id), 0) > 0:
+                    healing_price = self._replacement_price("item", int(item_id))
+                    if healing_price is None:
+                        return False
+                    healing_prices.append(healing_price)
+        return profit >= price + 2 * max(healing_prices, default=0)
+
+    def _replacement_price(self, kind: str, item_id: int) -> int | None:
+        stock = next(t for t in self.engine.tasks if t.key == "stock")
+        return next((e.price for e in stock.priced_shop(self.shop())
+                     if e.kind == kind and e.id == item_id), None)
+
+    def restock_demands(self):
+        context = self.hunt_economy.context(self.state, self.cfg, allow_center=True)
+        sample = self.hunt_economy.samples.get(context[0]) if context else None
+        key = (context, sample.level if sample else None, self.cfg.stock.model_dump_json())
+        now = time.monotonic()
+        cached = self._demand_cache
+        if cached is None or cached[0] != key or now - cached[1] >= 60:
+            demands = adaptive_demands(self.cfg.stock, self.hunt_economy.supply_rates(self.state, self.cfg))
+            self._demand_cache = (key, now, demands)
+        return self._demand_cache[2]
+
+    def _restock_snapshot(self) -> dict:
+        task = next(t for t in self.engine.tasks if t.key == "stock")
+        stock = self.effective_config().stock
+        if not task._spend_loaded:
+            task._load_spend(time.monotonic())
+        spent = task.spent_last_hour(time.monotonic())
+        budget = max(0, (self.state.gold or 0) - stock.gold_reserve)
+        if stock.max_spend_per_hour:
+            budget = min(budget, max(0, stock.max_spend_per_hour - spent))
+        entries = {e.key: e for e in task.priced_shop(self.shop())}
+        demands = self.restock_demands()
+        orders, notes = task.plan(self.shop(), stock, self.state.balls, self.state.items,
+                                 self.state.gold or 0, time.monotonic(), demands, mutate=False)
+        planned = {o.entry.key: o for o in orders}
+        rules = []
+        for rule in stock.rules:
+            if not rule.enabled:
+                continue
+            key = f"{rule.kind}:{rule.id}"
+            entry = entries.get(key)
+            have = (self.state.balls if rule.kind == "ball" else self.state.items).get(rule.id, 0)
+            demand = demands.get(key)
+            rate = demand.rate_h if demand else None
+            order = planned.get(key)
+            rules.append({"key": key, "name": entry.name if entry else key, "have": have,
+                          "below": demand.below if demand else rule.below,
+                          "target": demand.target if demand else max(rule.target, rule.below),
+                          "rate_h": round(rate, 1) if rate else None,
+                          "coverage_minutes": round(have * 60 / rate, 1) if rate else None,
+                          "source": demand.source if demand else "manual",
+                          "minimum_batch": demand.minimum_batch if demand else 1,
+                          "emergency": bool(demand and have <= demand.emergency_below),
+                          "next_qty": order.qty if order else 0, "next_cost": order.cost if order else 0})
+        return {"enabled": task.enabled(self.cfg), "status": task.status, "rules": rules,
+                "gold_reserve": stock.gold_reserve, "max_spend_per_hour": stock.max_spend_per_hour,
+                "spent_last_hour": spent, "budget": budget, "adaptive": stock.adaptive.model_dump(),
+                "plan_note": notes[0] if notes else "estoque suficiente" if not orders else "lote pronto para reposição"}
+
+    def _access_snapshot(self) -> dict:
+        controller = getattr(self.session, "interactions", None)
+        return {"mode": self.cfg.access.mode, "pending": getattr(controller, "pending", None),
+                "halted": getattr(controller, "halted", None)}
+
+    def _save_observation(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if self.economy.start_gold is None or (not force and now - self._economy_saved_at < 5):
+            return
+        self._economy_saved_at = now
+        report = {"updated_at": time.time(), "status": self.status.value,
+                  "actions_enabled": self.cfg.actions_enabled, "economy": self.economy.snapshot(),
+                  "hunt_economy": self.hunt_economy.snapshot(),
+                  "restock": self._restock_snapshot(), "access": self._access_snapshot(),
+                  "tasks": self.engine.statuses()}
+        try:
+            write_text_atomic(paths.MEASURE_DIR / f"{self.id}.session.json",
+                              json.dumps(report, ensure_ascii=False, indent=2))
+        except OSError as exc:
+            log.warning("não salvou a observação econômica: %s", exc)
 
     def _mode_summary(self) -> dict:
         task = next((t for t in self.engine.tasks if isinstance(t, ModeTask)), None)
@@ -510,6 +697,10 @@ class Instance:
         return f"Item {item_id}"
 
     def _set_status(self, status: Status, detail: str = "") -> None:
+        if self.status == Status.ONLINE and status != Status.ONLINE:
+            self.economy.pause(count_gap=status != Status.STOPPED)
+            self.hunt_economy.pause()
+            self.hunt_economy.save(force=True)
         changed = (status, detail) != (self.status, self.status_detail)
         self.status, self.status_detail = status, detail
         if changed:

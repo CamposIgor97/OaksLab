@@ -7,6 +7,8 @@ from PySide6.QtWidgets import (
 )
 
 from ui.formatting import duration, num, short
+from ui.economy import economy_text, economy_detail
+from ui.hunt_profit import HuntSummary
 
 STATUS_COLORS = {
     "parada": "#6b7280",
@@ -105,7 +107,7 @@ class InstanceCard(QFrame):
         self.s_gold = _Stat("Ouro")
         self.s_xp = _Stat("XP treinador/h")
         self.s_xpp = _Stat("XP pokemon/h")
-        self.s_goldh = _Stat("Ouro/h")
+        self.s_goldh = _Stat("Ouro bruto/h")
         self.s_kills = _Stat("Abates/h")
         self.s_caps = _Stat("Capturas · shiny")
         self.s_time = _Stat("Tempo caçando")
@@ -113,6 +115,11 @@ class InstanceCard(QFrame):
                                self.s_goldh, self.s_kills, self.s_caps, self.s_time)):
             grid.addWidget(w, i // 4, i % 4)
         root.addLayout(grid)
+        self.economy = QLabel("Economia: aguardando o saldo da conta")
+        self.economy.setWordWrap(True)
+        root.addWidget(self.economy)
+        self.hunt_summary = HuntSummary(self)
+        root.addWidget(self.hunt_summary)
 
         # tarefas do bot (estoque, automações, bônus)
         self.tasks = QLabel("")
@@ -178,6 +185,9 @@ class InstanceCard(QFrame):
         self._refresh_buttons()
 
     def set_snapshot(self, s: dict) -> None:
+        self.hunt_summary.set_snapshot(s)
+        self.economy.setText(economy_text(s))
+        self.economy.setToolTip(economy_detail(s))
         if "browser_open" in s and is_running(s) != self._browser_open:
             self._browser_open = is_running(s)
             self._refresh_buttons()

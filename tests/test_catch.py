@@ -6,6 +6,7 @@ import os
 
 import pytest
 
+from bot.capture import MAX_UNANSWERED
 from core.actions import ActionRejected, check_allowed
 from core.config import AppConfig, CaptureConfig, InstanceConfig
 from tests import test_fixes as fx
@@ -45,6 +46,103 @@ def test_species_mode_with_nothing_chosen_throws_nothing():
 
 def test_capture_is_off_by_default():
     assert AppConfig().instances[0].capture.enabled is False
+
+
+# ================================================================= jogo sem responder aos arremessos
+def drop_bodies(engine, first_slot, n=6):
+    events = []
+    for slot in range(first_slot, first_slot + n):
+        events += [p4.spawn(slot, 46, "Paras"), p4.death(slot, "Paras")]
+    engine.on_battle_events(events)
+
+
+def tick_until_paused(engine, clock, task, max_ticks=20):
+    start = task.failures
+    for _ in range(max_ticks):
+        p4.tick(engine, clock)
+        if task.failures > start:
+            return
+    raise AssertionError("a captura não pausou")
+
+
+def test_three_unanswered_throws_pause_capture():
+    engine, host, clock, task = p4.setup()
+    drop_bodies(engine, 1)
+    tick_until_paused(engine, clock, task)
+    sent = len(p4.throws(host))
+    assert sent >= MAX_UNANSWERED
+    assert task.retry_at - clock.t == pytest.approx(60)            # 1ª pausa: 1 min
+    assert "3 arremessos seguidos" in task.status and "pausa de 1 min" in task.status
+    assert any("sem resposta do jogo; pausa de 1 min" in line for line in host.logs)
+    for _ in range(19):                                            # 57 s depois, ainda parado
+        p4.tick(engine, clock)
+    assert len(p4.throws(host)) == sent
+    p4.tick(engine, clock, dt=4)                                   # passou a pausa: volta a arremessar
+    drop_bodies(engine, 20, n=1)
+    p4.tick(engine, clock)
+    assert len(p4.throws(host)) == sent + 1
+
+
+def test_retry_once_per_body_still_counts_toward_the_pause():
+    engine, host, clock, task = p4.setup()
+    drop_bodies(engine, 1, n=1)
+    p4.tick(engine, clock)
+    p4.tick(engine, clock, dt=p4.RESULT_WAIT_S + 1)               # sem resposta: 2ª tentativa no mesmo corpo
+    assert [slot for _b, slot in p4.throws(host)] == [1, 1] and task.unanswered == 1
+    p4.tick(engine, clock, dt=p4.RESULT_WAIT_S + 1)
+    assert task.unanswered == 2 and not task.corpses and task.failures == 0
+    assert "2 sem resposta" in task.status
+
+
+def silent_body(engine, clock, slot):
+    """Um corpo, duas tentativas, nenhuma resposta: soma 2 arremessos sem resposta."""
+    drop_bodies(engine, slot, n=1)
+    p4.tick(engine, clock)
+    p4.tick(engine, clock, dt=p4.RESULT_WAIT_S + 1)
+    p4.tick(engine, clock, dt=p4.RESULT_WAIT_S + 1)
+
+
+def test_any_answer_resets_the_count():
+    engine, host, clock, task = p4.setup()
+    silent_body(engine, clock, 1)
+    assert task.unanswered == 2
+    engine.on_battle_events([{"k": "bola", "slot": 99, "sucesso": False}])   # resposta, mesmo de outro corpo
+    assert task.unanswered == 0 and task.failures == 0
+    silent_body(engine, clock, 2)
+    assert task.unanswered == 2 and task.failures == 0             # sem o zero seriam 4: já teria pausado
+
+
+def test_game_refusal_resets_the_count():
+    engine, host, clock, task = p4.setup()
+    drop_bodies(engine, 1)
+    while task.unanswered < 2:
+        p4.tick(engine, clock)
+    engine.on_server_error("bola.semCorpo", "Esse corpo já sumiu")
+    assert task.unanswered == 0
+
+
+def test_pause_doubles_is_capped_and_resets_after_an_answer():
+    engine, host, clock, task = p4.setup()
+    drop_bodies(engine, 1)
+    tick_until_paused(engine, clock, task)
+    assert task.retry_at - clock.t == pytest.approx(60)
+    clock.t = task.retry_at
+    drop_bodies(engine, 20)
+    tick_until_paused(engine, clock, task)
+    assert task.retry_at - clock.t == pytest.approx(120)          # 2ª pausa seguida: 2 min
+    engine.on_battle_events([{"k": "bola", "slot": 20, "sucesso": True}])
+    assert task.failures == 0
+    assert any("voltou a responder" in line for line in host.logs)
+    clock.t = task.retry_at
+    drop_bodies(engine, 40)
+    tick_until_paused(engine, clock, task)
+    assert task.retry_at - clock.t == pytest.approx(60)           # depois da resposta, recomeça em 1 min
+    task.failures = 20
+    clock.t = task.retry_at
+    drop_bodies(engine, 60)
+    tick_until_paused(engine, clock, task)
+    assert task.retry_at - clock.t == pytest.approx(30 * 60)      # teto de 30 min
+    assert "pausa de 30 min" in task.status
 
 
 # ================================================================= regras do ball.throw

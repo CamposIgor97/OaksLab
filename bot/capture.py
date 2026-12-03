@@ -20,6 +20,7 @@ jogo e a conta pode ser banida. A captura vem desligada e a tela pede confirmaç
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Callable
 
@@ -31,6 +32,9 @@ CORPSE_S = 27.0        # o corpo dura 30 s no jogo; folga para o tique de 3 s
 RESULT_WAIT_S = 5.0    # sem `bola` nesse tempo, o arremesso foi ignorado
 MAX_ATTEMPTS = 2       # arremessos por corpo quando o servidor não responde
 CAUGHT_HOLD_S = 6.0    # depois de `capturado`, espera a Pokédex atualizar antes de decidir de novo
+MAX_UNANSWERED = 3     # arremessos seguidos sem `bola` → pausa (1, 2, 4… até 30 min; Task.fail)
+
+log = logging.getLogger(__name__)
 
 
 def capture_ball(config: CaptureConfig, inventory: dict[int, int], catalog: list[dict] | None = None) -> int | None:
@@ -96,6 +100,8 @@ class CaptureTask(Task):
         self.throws = 0
         self.caught = 0
         self.skipped = 0
+        self.unanswered = 0        # arremessos seguidos sem `bola`; zera com qualquer resposta do jogo
+        self._silence_pause = False  # pausado por falta de resposta (para avisar quando o jogo voltar)
 
     def enabled(self, cfg: InstanceConfig) -> bool:
         return cfg.capture.enabled
@@ -119,11 +125,19 @@ class CaptureTask(Task):
             elif k == "morte" and e.get("quem") == "selvagem":
                 slot = _int(e.get("slot"))
                 if slot is not None:
-                    self.corpses[slot] = Corpse(slot, self.slot_species.get(slot), str(e.get("nome") or ""))
+                    seen = e.get("_oaks_observed_at")
+                    self.corpses[slot] = Corpse(slot, self.slot_species.get(slot), str(e.get("nome") or ""),
+                                               expires=seen + CORPSE_S if seen is not None else None)
             elif k == "bola":
+                # o jogo respondeu a um arremesso: zera a contagem e a espera acumulada
+                self.unanswered = 0
+                self.ok()
+                if self._silence_pause:
+                    self._silence_pause = False
+                    ctx_log("captura: o jogo voltou a responder aos arremessos")
                 slot = _int(e.get("slot"))
-                if slot is not None and self.corpses.pop(slot, None) is not None:
-                    self.ok()
+                if slot is not None:
+                    self.corpses.pop(slot, None)
             elif k == "capturado":
                 p = e.get("pokemon") or {}
                 sp = _int(p.get("speciesId"))
@@ -135,6 +149,7 @@ class CaptureTask(Task):
         # o jogo recusou o arremesso (corpo sumiu, sem bola…): larga esse corpo e espera pouco
         if self._last_slot is not None:
             self.corpses.pop(self._last_slot, None)
+        self.unanswered = 0  # recusa também é resposta
         self.failures += 1
         self.retry_at = now + min(60.0, 5.0 * 2 ** (self.failures - 1))
         self.status = f"o jogo recusou: {texto or chave}"
@@ -170,6 +185,21 @@ class CaptureTask(Task):
                 self._caught_hold[sp] = now + CAUGHT_HOLD_S
             elif until <= now:
                 self._caught_hold.pop(sp, None)
+        # arremesso sem `bola` no prazo: conta uma vez (o corpo ainda pode ter a 2ª tentativa)
+        for c in self.corpses.values():
+            if c.thrown_at is not None and now - c.thrown_at >= RESULT_WAIT_S:
+                c.thrown_at = None
+                self.unanswered += 1
+                log.info("captura: arremesso no slot %s sem resposta (%d seguidos)", c.slot, self.unanswered)
+        if self.unanswered >= MAX_UNANSWERED:
+            n, self.unanswered = self.unanswered, 0
+            self.fail(now, "")
+            wait = _wait_text(self.retry_at - now)
+            self.status = f"o jogo não respondeu a {n} arremessos seguidos; pausa de {wait}"
+            self._silence_pause = True
+            ctx.log(f"captura: {n} arremessos seguidos sem resposta do jogo; pausa de {wait}")
+            log.warning("captura pausada por %s: %d arremessos sem resposta", wait, n)
+            return
         for c in list(self.corpses.values()):
             if c.expires is None:
                 c.expires = now + CORPSE_S
@@ -189,6 +219,9 @@ class CaptureTask(Task):
 
         waiting = {c.slot for c in self.corpses.values()
                    if c.thrown_at is not None and now - c.thrown_at < RESULT_WAIT_S}
+        if waiting and ctx.cfg.access.mode != "protocol":
+            self.status = "aguardando resultado da bola · " + self._summary()
+            return
         ready = []
         for c in sorted(self.corpses.values(), key=lambda c: c.expires or now):
             if c.slot in waiting:
@@ -209,10 +242,13 @@ class CaptureTask(Task):
         if ball_id is None:
             self.status = "sem nenhuma das bolas marcadas na mochila"
             return
+        if ctx.cfg.capture.protect_profit and (ctx.capture_affordable is None or not ctx.capture_affordable(ball_id)):
+            self.status = "aguardando loot para cobrir a bola e a reserva de poções"
+            return
         c = ready[0]
         self._last_slot = c.slot
         if await ctx.api.throw_ball(ball_id, c.slot):
-            c.thrown_at = now
+            c.thrown_at = ctx.now
             c.attempts += 1
             self.throws += 1
             self.status = f"bola {ball_id} em {c.name or ctx.state.species_name(c.species_id)} · {self._summary()}"
@@ -220,7 +256,12 @@ class CaptureTask(Task):
     def _summary(self) -> str:
         bolas = "1 bola" if self.throws == 1 else f"{self.throws} bolas"
         capt = "1 captura" if self.caught == 1 else f"{self.caught} capturas"
-        return f"{bolas} · {capt} nesta sessão"
+        silent = f" · {self.unanswered} sem resposta" if self.unanswered else ""
+        return f"{bolas} · {capt} nesta sessão{silent}"
+
+
+def _wait_text(seconds: float) -> str:
+    return f"{round(seconds / 60)} min" if seconds >= 60 else f"{round(seconds)} s"
 
 
 def _int(v) -> int | None:

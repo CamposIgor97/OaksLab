@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable
 
 from bot.api import GameApi
+from bot.restock import SupplyDemand, adaptive_demands
 from core.config import GameAutomationConfig, InstanceConfig, StockConfig
 from core.fileio import write_text_atomic
 from core.state import GameState
@@ -40,7 +41,9 @@ class Ctx:
     server_ms: float    # hora do servidor (ms)
     log: Callable[[str], None]
     ranking: list = field(default_factory=list)   # bot.planner.Choice, a melhor primeiro
+    capture_affordable: Callable[[int], bool] | None = None
     ranking_age_s: float = 0.0
+    stock_demands: dict[str, SupplyDemand] = field(default_factory=dict)
 
 
 def fmt(n: float | int | None) -> str:
@@ -103,7 +106,8 @@ class Order:
 
 def plan_purchases(shop: list[ShopEntry], stock: StockConfig, balls: dict[int, int], items: dict[int, int],
                    gold: int, spent_last_hour: int = 0, filling: set[str] | None = None,
-                   skip: set[str] | None = None) -> tuple[list[Order], list[str]]:
+                   skip: set[str] | None = None, demands: dict[str, SupplyDemand] | None = None,
+                   last_buy: dict[str, float] | None = None, now: float = 0.0) -> tuple[list[Order], list[str]]:
     """Compras que as regras pedem agora, cabendo no ouro (menos a reserva) e no teto por hora.
 
     Uma regra dispara quando a quantidade fica abaixo de `below` e compra até chegar em
@@ -111,8 +115,21 @@ def plan_purchases(shop: list[ShopEntry], stock: StockConfig, balls: dict[int, i
     as regras que já dispararam e ainda não chegaram no alvo.
     Devolve (pedidos, avisos).
     """
+    if not stock.enabled:
+        return [], ["reposição desligada"]
     filling = filling if filling is not None else set()
     skip = skip or set()
+    demands = adaptive_demands(stock, {}) if demands is None else demands
+    last_buy = last_buy or {}
+    if stock.adaptive.enabled:
+        def priority(entry):
+            d = demands.get(entry.key)
+            have = (balls if entry.kind == "ball" else items).get(entry.id, 0)
+            urgent = bool(d and have <= d.emergency_below)
+            runway = (have * 60 / d.rate_h if d and d.rate_h else
+                      have / max(1, d.below) * stock.adaptive.reorder_minutes if d else float('inf'))
+            return (0 if urgent else 1, 0 if urgent and entry.category in ("heal", "revive") else 1, runway)
+        shop = sorted(shop, key=priority)
     budget = max(0, int(gold or 0) - stock.gold_reserve)
     if stock.max_spend_per_hour:
         budget = min(budget, max(0, stock.max_spend_per_hour - spent_last_hour))
@@ -124,15 +141,30 @@ def plan_purchases(shop: list[ShopEntry], stock: StockConfig, balls: dict[int, i
             filling.discard(entry.key)
             continue
         have = (balls if entry.kind == "ball" else items).get(entry.id, 0)
-        target = max(rule.target, rule.below)
-        if have < rule.below:
+        demand = demands.get(entry.key)
+        below = demand.below if demand else rule.below
+        target = demand.target if demand else max(rule.target, rule.below)
+        if demand and have >= below:
+            # A partial but useful batch ends this trip. Reopen only when the
+            # trigger is crossed again, rather than topping up after every use.
+            filling.discard(entry.key)
+            continue
+        if have < below:
             filling.add(entry.key)
         if entry.key not in filling:
             continue
         if have >= target:
             filling.discard(entry.key)
             continue
+        urgent = bool(demand and have <= demand.emergency_below)
+        if demand and not urgent and now - last_buy.get(entry.key, -1e12) < stock.adaptive.cooldown_minutes * 60:
+            notes.append(f"aguardando intervalo de reposição de {entry.name}")
+            continue
         qty = min(target - have, MAX_PER_ORDER, budget // entry.price if entry.price > 0 else 0)
+        batch = min(target - have, MAX_PER_ORDER, demand.minimum_batch) if demand else 1
+        if demand and not urgent and qty < batch:
+            notes.append(f"aguardando lote de {fmt(batch)} {entry.name} ({fmt(batch * entry.price)} ouro)")
+            break  # save the surplus for the most urgent supply instead of starving it
         if qty <= 0:
             notes.append(f"sem ouro para {entry.name}")
             continue
@@ -171,6 +203,7 @@ class StockTask(Task):
         self._pending: PendingBuy | None = None
         self._item_fails: dict[str, int] = {}
         self._skip_until: dict[str, float] = {}
+        self._last_buy: dict[str, float] = {}
         self._unit_price: dict[str, int] = {}           # maior preço por unidade que o jogo já cobrou
         # o gasto da última hora vai para o disco: reiniciar o app não zera o teto por hora
         self._spend_path = spend_path
@@ -192,6 +225,13 @@ class StockTask(Task):
         """A loja com o preço real quando o jogo já cobrou mais do que a tabela diz."""
         return [replace(e, price=self._unit_price[e.key]) if self._unit_price.get(e.key, 0) > e.price else e
                 for e in shop]
+
+    def plan(self, shop, stock, balls, items, gold, now, demands=None, *, mutate=True):
+        if not self._spend_loaded:
+            self._load_spend(now)
+        return plan_purchases(self.priced_shop(shop), stock, balls, items, gold,
+            self.spent_last_hour(now), self.filling if mutate else set(self.filling),
+            {k for k, t in self._skip_until.items() if t > now}, demands, self._last_buy, now)
 
     @staticmethod
     def _rose_enough(p: PendingBuy, balls: dict[int, int], items: dict[int, int]) -> bool:
@@ -220,11 +260,8 @@ class StockTask(Task):
                     ctx.log(f"estoque: a compra de {p.entry.name} não confirmou {fails} vezes; pausando este item por 30 min")
                 self.fail(ctx.now, f"a compra de {p.entry.name} não confirmou; tento de novo mais tarde")
                 return
-        skip = {k for k, t in self._skip_until.items() if t > ctx.now}
-        orders, notes = plan_purchases(
-            self.priced_shop(ctx.shop), ctx.cfg.stock, balls, items, ctx.state.gold or 0,
-            self.spent_last_hour(ctx.now), self.filling, skip,
-        )
+        orders, notes = self.plan(ctx.shop, ctx.cfg.stock, balls, items,
+                                  ctx.state.gold or 0, ctx.now, ctx.stock_demands or None)
         if not orders:
             hour_cap = ctx.cfg.stock.max_spend_per_hour
             if hour_cap and self.spent_last_hour(ctx.now) >= hour_cap:
@@ -238,6 +275,7 @@ class StockTask(Task):
         have = (balls if o.entry.kind == "ball" else items).get(o.entry.id, 0)
         if await ctx.api.buy(o.entry.kind, o.entry.id, o.qty):
             self._pending = PendingBuy(o.entry, have, o.qty, o.cost, ctx.now, ctx.now + CONFIRM_TIMEOUT_S)
+            self._last_buy[o.entry.key] = ctx.now
             self.spend_log.append((ctx.now, o.cost))
             self._save_spend(ctx.now)
             self.status = f"comprando {fmt(o.qty)} {o.entry.name} ({fmt(o.cost)} ouro)"
@@ -291,6 +329,11 @@ class StockTask(Task):
             log.warning("gasto da última hora ilegível %s: %s", self._spend_path, exc)
             return
         offset = self._wall() - now
+        for key, stamp in ((raw.get("last_buy") or {}) if isinstance(raw, dict) else {}).items():
+            try:
+                self._last_buy[key] = min(float(stamp) - offset, now)
+            except (ValueError, TypeError):
+                continue
         for item in (raw.get("gastos") if isinstance(raw, dict) else None) or []:
             try:
                 t, c = float(item[0]) - offset, int(item[1])
@@ -304,7 +347,8 @@ class StockTask(Task):
             return
         self.spent_last_hour(now)  # tira o que já passou de 1 h
         offset = self._wall() - now
-        data = {"gastos": [[round(t + offset, 3), c] for t, c in self.spend_log]}
+        data = {"gastos": [[round(t + offset, 3), c] for t, c in self.spend_log],
+                "last_buy": {k: round(t + offset, 3) for k, t in self._last_buy.items()}}
         try:
             write_text_atomic(self._spend_path, json.dumps(data))
         except OSError as exc:

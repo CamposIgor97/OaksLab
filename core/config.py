@@ -11,10 +11,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 from core import paths
 from core.fileio import write_text_atomic
+from core.timing import AccessConfig
 
 log = logging.getLogger(__name__)
 
@@ -31,12 +32,35 @@ class StockRule(BaseModel):
     target: int = Field(default=0, ge=0)
 
 
+class AdaptiveStockConfig(BaseModel):
+    enabled: bool = False
+    coverage_minutes: int = Field(60, ge=5, le=1440)
+    reorder_minutes: int = Field(15, ge=1, le=240)
+    minimum_batch_minutes: int = Field(15, ge=1, le=240)
+    emergency_minutes: int = Field(3, ge=1, le=60)
+    cooldown_minutes: int = Field(5, ge=0, le=240)
+    safety_pct: int = Field(25, ge=0, le=200)
+
+    @model_validator(mode="after")
+    def ordered_windows(self):
+        if self.reorder_minutes >= self.coverage_minutes:
+            raise ValueError("reorder window must be shorter than coverage")
+        if self.emergency_minutes > self.reorder_minutes:
+            raise ValueError("emergency window must not exceed reorder window")
+        if self.minimum_batch_minutes > self.coverage_minutes:
+            raise ValueError("minimum batch must fit the coverage window")
+        return self
+
+
 class StockConfig(BaseModel):
     enabled: bool = True
     # Nunca gastar abaixo deste ouro.
     gold_reserve: int = Field(default=0, ge=0)
+    # Uses the greater of this floor and the opening balance for this session.
+    protect_starting_gold: bool = False
     # Teto de gasto por hora (0 = sem teto).
     max_spend_per_hour: int = Field(default=0, ge=0)
+    adaptive: AdaptiveStockConfig = Field(default_factory=AdaptiveStockConfig)
     rules: list[StockRule] = Field(default_factory=list)
 
     def rule(self, kind: str, item_id: int) -> StockRule | None:
@@ -79,6 +103,8 @@ class CaptureConfig(BaseModel):
     ball_ids: list[int] = Field(default_factory=lambda: [1])
     # Com mais de uma permitida: strong = a de maior catchRate primeiro, cheap = a mais barata
     prefer: Literal["strong", "cheap"] = "strong"
+    # Confirmed loot must cover consumed supplies, the next ball and a healing buffer.
+    protect_profit: bool = False
 
 
 class ModeConfig(BaseModel):
@@ -130,6 +156,7 @@ class InstanceConfig(BaseModel):
     actions_burst: int = 3
     # Chave geral: com False o bot só observa (painel e gravação), não envia nada.
     actions_enabled: bool = True
+    access: AccessConfig = Field(default_factory=AccessConfig)
     stock: StockConfig = Field(default_factory=StockConfig)
     capture: CaptureConfig = Field(default_factory=CaptureConfig)
     automation: GameAutomationConfig = Field(default_factory=GameAutomationConfig)

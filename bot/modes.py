@@ -287,10 +287,10 @@ class ModeTask(Task):
             if not await ctx.api.select_hunt(target.slug):
                 self.fail(now, "não consegui pedir a troca de hunt")
                 return
-            self._last_hunt_cmd = now
+            self._last_hunt_cmd = ctx.now
             self._commanded_slug = target.slug
             self._pending = ("hunt", target.slug)
-            self.pending_until = now + CONFIRM_TIMEOUT_S
+            self.pending_until = ctx.now + CONFIRM_TIMEOUT_S
             ctx.log(f"{MODE_LABELS[mode.mode]}: indo para {target.name} (Nv {target.level}) — "
                     f"{fmt_rate(value)} {metric_label} ({measured})" + (f" · {why}" if why else ""))
             self.status = f"indo para {where}"
@@ -308,9 +308,9 @@ class ModeTask(Task):
             if not await ctx.api.set_active(want):
                 self.fail(now, "não consegui trocar o pokemon ativo")
                 return
-            self._last_active_cmd = now
+            self._last_active_cmd = ctx.now
             self._pending = ("active", want)
-            self.pending_until = now + CONFIRM_TIMEOUT_S
+            self.pending_until = ctx.now + CONFIRM_TIMEOUT_S
             ctx.log(f"{MODE_LABELS[mode.mode]}: ativo {target.pokemon_name} Nv {target.pokemon_level} em {target.name}")
             self.status = f"trocando o ativo para {target.pokemon_name}"
             return

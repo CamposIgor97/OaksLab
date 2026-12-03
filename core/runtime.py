@@ -26,6 +26,7 @@ class BotRuntime:
         self.headless = headless
         self.loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run, name="bot-runtime", daemon=True)
+        self._shutdown_future: Future | None = None
         self._pw_cm = None
         self._pw: Playwright | None = None
         self._pw_lock = asyncio.Lock()  # "Iniciar contas ativas" abre várias ao mesmo tempo
@@ -62,9 +63,15 @@ class BotRuntime:
             self.instances[cfg.id].update_config(cfg)
         return self.submit(apply(), f"configurar {cfg.id}")
 
+    def request_shutdown(self) -> Future:
+        """Begin closing without blocking the GUI thread hosting Chromium."""
+        if self._shutdown_future is None:
+            self._shutdown_future = self.submit(self._shutdown(), "encerrar o motor")
+        return self._shutdown_future
+
     def shutdown(self, timeout: float = 15.0) -> None:
         try:
-            self.submit(self._shutdown()).result(timeout=timeout)
+            self.request_shutdown().result(timeout=timeout)
         except Exception:
             log.exception("erro ao encerrar o motor")
         self.loop.call_soon_threadsafe(self.loop.stop)

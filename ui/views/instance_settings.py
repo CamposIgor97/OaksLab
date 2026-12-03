@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from core.config import InstanceConfig, StockRule
+from core.config import InstanceConfig, StockRule, AdaptiveStockConfig
 from game.catalog import CATEGORY_TITLES, DEFAULT_BALLS, MAX_PER_ORDER, ShopEntry
 from ui.formatting import num
 from ui.icons import IconProvider
@@ -156,6 +156,12 @@ class InstanceSettingsDialog(QDialog):
     def _have(self, entry: ShopEntry) -> int:
         return int((self.snap.get("inventory") or {}).get(entry.key, 0) or 0)
 
+    def _sync_adaptive_ranges(self, *_):
+        f = self.adaptive_fields
+        f["reorder_minutes"].setMaximum(min(240, f["coverage_minutes"].value() - 1))
+        f["minimum_batch_minutes"].setMaximum(min(240, f["coverage_minutes"].value()))
+        f["emergency_minutes"].setMaximum(min(60, f["reorder_minutes"].value()))
+
     # ------------------------------------------------------------------ Estoque
     def _stock_tab(self) -> QWidget:
         st = self.cfg.stock
@@ -164,6 +170,9 @@ class InstanceSettingsDialog(QDialog):
         self.stock_on = QCheckBox("Repor estoque automaticamente")
         self.stock_on.setChecked(st.enabled)
         lay.addWidget(self.stock_on)
+        self.protect_gold = QCheckBox("Preservar também o saldo de ouro ao abrir a conta")
+        self.protect_gold.setChecked(st.protect_starting_gold)
+        lay.addWidget(self.protect_gold)
         lay.addWidget(_note(
             "Quando a quantidade de um item fica abaixo do mínimo, o bot compra no Market do NPC "
             "até chegar no alvo. Cada compra tem no máximo 9.999 unidades; se faltar mais, ele faz outra."
@@ -183,6 +192,31 @@ class InstanceSettingsDialog(QDialog):
         if gold is not None:
             limits.addWidget(QLabel(f"Ouro agora: <b>{num(gold)}</b>"))
         lay.addLayout(limits)
+
+        self.adaptive_on = QGroupBox("Planejar a reposição pela duração dos suprimentos nesta hunt")
+        self.adaptive_on.setCheckable(True)
+        self.adaptive_on.setChecked(st.adaptive.enabled)
+        coverage = QGridLayout(self.adaptive_on)
+        self.adaptive_fields = {}
+        fields = [("coverage_minutes", "Cobrir", 1440, " min"),
+                  ("reorder_minutes", "Repor quando restarem", 240, " min"),
+                  ("minimum_batch_minutes", "Lote mínimo", 240, " min"),
+                  ("emergency_minutes", "Emergência abaixo de", 60, " min"),
+                  ("cooldown_minutes", "Intervalo mínimo", 240, " min"),
+                  ("safety_pct", "Margem extra", 200, "%")]
+        for i, (key, label, maximum, suffix) in enumerate(fields):
+            field = _spin(getattr(st.adaptive, key), maximum, suffix)
+            field.setMinimum(5 if key == "coverage_minutes" else 0 if key in ("cooldown_minutes", "safety_pct") else 1)
+            self.adaptive_fields[key] = field
+            coverage.addWidget(QLabel(label), i // 3, (i % 3) * 2)
+            coverage.addWidget(field, i // 3, (i % 3) * 2 + 1)
+        self.adaptive_fields["coverage_minutes"].valueChanged.connect(self._sync_adaptive_ranges)
+        self.adaptive_fields["reorder_minutes"].valueChanged.connect(self._sync_adaptive_ranges)
+        self._sync_adaptive_ranges()
+        coverage.addWidget(_note("Usa consumo confirmado desta hunt e Pokémon. Até medir, usa os limites manuais abaixo, "
+            "esperando um lote útil. Com pouco estoque, permite uma reposição de emergência dentro do orçamento. "
+            "Veja quantidades e duração previstas em Analisar hunt."), 2, 0, 1, 6)
+        lay.addWidget(self.adaptive_on)
 
         box = QWidget()
         grid = QGridLayout(box)
@@ -232,6 +266,11 @@ class InstanceSettingsDialog(QDialog):
         self.capture_on.setObjectName("bigCheck")
         self.capture_on.setChecked(capture.enabled)
         lay.addWidget(self.capture_on)
+        self.protect_profit = QCheckBox("Capturar só com loot suficiente para repor os consumíveis")
+        self.protect_profit.setChecked(capture.protect_profit)
+        self.protect_profit.setToolTip("Espera o loot cobrir o consumo confirmado, a próxima bola e mais duas poções. "
+                                      "Se faltar preço ou houver desconexão, espera inspeção e reabertura.")
+        lay.addWidget(self.protect_profit)
         risk = _note(CAPTURE_RISK)
         risk.setTextFormat(Qt.RichText)
         lay.addWidget(risk)
@@ -381,6 +420,7 @@ class InstanceSettingsDialog(QDialog):
             ball_ids += [i for i in cur.ball_ids if i not in self.capture_ball_checks]  # fora da lista agora
         return {
             "enabled": self.capture_on.isChecked(),
+            "protect_profit": self.protect_profit.isChecked(),
             "targets": targets,
             "until_count": self.capture_until.value(),
             "species_ids": sorted({int(i) for i in species} | set(self._hidden_species)),
@@ -558,7 +598,10 @@ class InstanceSettingsDialog(QDialog):
                 return
         self.mode_tab.apply(c.mode)
         c.stock.enabled = self.stock_on.isChecked()
+        c.stock.adaptive = AdaptiveStockConfig(enabled=self.adaptive_on.isChecked(),
+            **{key: field.value() for key, field in self.adaptive_fields.items()})
         c.stock.gold_reserve = self.gold_reserve.value()
+        c.stock.protect_starting_gold = self.protect_gold.isChecked()
         c.stock.max_spend_per_hour = self.max_hour.value()
         c.stock.rules = [r for r in (row.rule() for row in self.stock_rows) if r is not None]
 

@@ -5,6 +5,8 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
 from ui.widgets.browser_host import BrowserHost
+from ui.economy import economy_text, economy_detail
+from ui.hunt_profit import HuntSummary
 
 
 class DeckPane(QFrame):
@@ -64,6 +66,12 @@ class DeckPane(QFrame):
         root.addLayout(head)
         self.browser = BrowserHost()
         root.addWidget(self.browser, 1)
+        self.economy = QLabel("Economia: aguardando o saldo da conta")
+        self.economy.setObjectName("deckEconomy")
+        self.economy.setWordWrap(True)
+        root.addWidget(self.economy)
+        self.hunt_summary = HuntSummary(self)
+        root.addWidget(self.hunt_summary)
         self.set_enabled_config(enabled)
         self.set_status("parada", "")
 
@@ -89,6 +97,9 @@ class DeckPane(QFrame):
         self.actions.setText("Bot" if on else "Pausado")
 
     def set_snapshot(self, snapshot: dict) -> None:
+        self.hunt_summary.set_snapshot(snapshot)
+        self.economy.setText(economy_text(snapshot))
+        self.economy.setToolTip(economy_detail(snapshot))
         nick = snapshot.get("nick")
         hunt = snapshot.get("hunt")
         if nick or hunt:
