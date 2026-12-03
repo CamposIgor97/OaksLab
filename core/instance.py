@@ -261,9 +261,10 @@ class Instance:
         session = self.session
         if not self.action_block_reason() or session is None:
             return
+        action = session.interactions.halted_action
         result = await session.recover()
         if self.session is session and result is not None:
-            self._log(f"acesso: navegação reconciliada com o estado atual ({result.value}); ações liberadas")
+            self._log(f"acesso: {action} reconciliado ({result.value}); ações liberadas sem repetir a entrada")
             self._request_snapshot(force=True)
 
     async def set_zoom(self, percent: int) -> None:

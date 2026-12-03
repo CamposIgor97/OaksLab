@@ -26,7 +26,7 @@ async def setup(page, tmp_path):
         <div id="caidos-bolas"><button class="caidos-bola on"><img src="/ball-poke.png"></button></div>
         <div id="caidos-lista"><button class="caido" data-slot="1">Shellder</button></div>`);
       document.querySelector('.caido').onclick = async () => {
-        await emit({t:'ball.throw',ballId:1,slot:1}, [{k:'bola',slot:1}]);
+        await emit({t:'ball.throw',ballId:1,slot:1}, [{k:'bola',slot:1,ballId:1}]);
         document.querySelector('.caido').remove();
       };
       window.huntClicks = 0;
@@ -154,7 +154,7 @@ def test_unconfirmed_consumption_never_uses_navigation_recovery(tmp_path, packet
             await page.evaluate("() => { window.action = async data => window.noReply(data.packet); }")
             await page.expose_function("noReply", lambda msg: session._frame("out", json.dumps(msg)))
             assert (await session.send(packet))["erro"] == "unknown"
-            assert not session.interactions.can_reconcile
+            assert session.interactions.can_reconcile == (packet == BALL)
             await state_tick(session)
             assert await session.recover() is None
             assert not (await session.send(packet))["ok"]

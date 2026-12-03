@@ -9,6 +9,8 @@ def economy_text(snapshot: dict) -> str:
         action = access.get("halted_action") or "ação"
         next_step = ("aguardando estado atualizado para recuperar" if access.get("recoverable")
                      else "inspecione o jogo; pare e inicie a conta")
+        if access.get("recoverable") and action == "ball.throw":
+            next_step = "aguardando confirmação tardia do arremesso; sem gastar outra bola"
         warning = f"AÇÕES BLOQUEADAS · {action} sem confirmação · {next_step}\n"
     e = snapshot.get("economy") or {}
     if e.get("start_gold") is None:
@@ -46,7 +48,10 @@ def economy_detail(snapshot: dict) -> str:
     access = snapshot.get("access") or {}
     if access.get("halted"):
         lines.append(f"Acesso interrompido: {access['halted']}")
-        lines.append("Navegação: aguardando estado atualizado e confirmação visual para recuperar."
-                     if access.get("recoverable") else
-                     "Inspecione o jogo e reabra a conta; um consumo incerto nunca é repetido automaticamente.")
+        if access.get("recoverable") and access.get("halted_action") == "ball.throw":
+            lines.append("Captura: aguardando confirmação da bola e do alvo originais, estado recente e conclusão visual; não repete o arremesso.")
+        else:
+            lines.append("Navegação: aguardando estado atualizado e confirmação visual para recuperar."
+                         if access.get("recoverable") else
+                         "Inspecione o jogo e reabra a conta; um consumo incerto nunca é repetido automaticamente.")
     return "\n".join(lines)

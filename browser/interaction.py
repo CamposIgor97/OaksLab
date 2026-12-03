@@ -56,7 +56,7 @@ class ActionPlan:
     steps: list[InputStep]
     outcome: Probe
     valid: Guard = lambda: True
-    # Observe-only recovery, explicitly supplied for safe navigation. Never replay
+    # Observe-only recovery, explicitly supplied by each action. Never replay
     # an input here; consumed items still require their original confirmation.
     reconcile: Probe | None = None
 
@@ -208,7 +208,7 @@ class InteractionController:
         return Outcome.UNKNOWN
 
     async def recover(self, active: Guard = lambda: True) -> Outcome | None:
-        """Reconcile a late navigation result without sending another input."""
+        """Reconcile a confirmed late result without sending another input."""
         async with self._lock:
             if not self.halted or not self.can_reconcile:
                 return None

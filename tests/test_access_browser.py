@@ -65,7 +65,7 @@ def test_capture_uses_trusted_input_and_waits_for_visible_result(tmp_path):
             session.interactions = InteractionController(page, session.access)
             async def action(msg):
                 session._frame("out", json.dumps(msg))
-                session._frame("in", json.dumps({"t": "batalha", "ev": [{"k": "bola", "slot": 1}]}))
+                session._frame("in", json.dumps({"t": "batalha", "ev": [{"k": "bola", "slot": 1, "ballId": 1}]}))
                 await page.evaluate("() => setTimeout(() => document.querySelector('.caido').remove(), 100)")
             await page.expose_function("action", action)
             result = await session.send({"t": "ball.throw", "ballId": 1, "slot": 1})

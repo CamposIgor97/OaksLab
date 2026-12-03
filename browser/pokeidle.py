@@ -31,6 +31,8 @@ class PokeIdleUI:
         self.sent = False
         self.error = False
         self.events: list[dict] = []
+        self.capture_requests = 0
+        self.capture_receipt: dict | None = None
         self.reply = False
         self.generations: dict[int, int] = {}
         self.world_generation = 0
@@ -63,6 +65,12 @@ class PokeIdleUI:
                     self.generations[slot] = self.generations.get(slot, 0) + 1
         if self.expected is None:
             return
+        capture = self.expected.get("t") == "ball.throw"
+        if (capture and direction == "out" and msg.get("t") == "ball.throw"
+                and type(msg.get("slot")) is int and msg["slot"] == self.expected["slot"]):
+            # A second request for this slot makes a late receipt ambiguous,
+            # even if a user selected a different ball for that second request.
+            self.capture_requests += 1
         if direction == "out" and all(type(msg.get(k)) is type(v) and msg.get(k) == v
                                       for k, v in self.expected.items()):
             self.sent = True
@@ -70,7 +78,17 @@ class PokeIdleUI:
             if msg.get("t") == "erro":
                 self.error = True
             if msg.get("t") == "batalha":
-                self.events.extend(e for e in battle_events if isinstance(e, dict))
+                if capture:
+                    # Retain one correlated receipt, not an unbounded battle log
+                    # while a halted action waits for its delayed confirmation.
+                    for e in battle_events:
+                        if (self.capture_receipt is None and isinstance(e, dict)
+                                and e.get("k") == "bola" and not e.get("safari")
+                                and all(type(e.get(k)) is int and e[k] == self.expected[k]
+                                        for k in ("slot", "ballId"))):
+                            self.capture_receipt = dict(e)
+                else:
+                    self.events.extend(e for e in battle_events if isinstance(e, dict))
             if msg.get("t") == "passe" and msg.get("resgate"):
                 self.reply = True
 
@@ -117,6 +135,7 @@ class PokeIdleUI:
     async def plan(self, msg: dict, valid=lambda: True) -> ActionPlan:
         check_allowed(msg)
         self.expected, self.sent, self.error, self.events, self.reply = dict(msg), False, False, [], False
+        self.capture_requests, self.capture_receipt = 0, None
         s = self.state()
         t = msg["t"]
         steps = []
@@ -133,11 +152,28 @@ class PokeIdleUI:
             epoch = (self.world_generation, self.generations.get(msg["slot"], 0))
             original_valid = valid
             valid = lambda: original_valid() and epoch == (self.world_generation, self.generations.get(msg["slot"], 0))
+            revision_before_click = self.state_revision
+            async def before_throw():
+                nonlocal revision_before_click
+                revision_before_click = self.state_revision
+                return await self.visible(ball + ".on")
             steps = [self.close_modal(), InputStep(ball, ActionKind.MENU,
                          skip=lambda: self.visible(ball + ".on"), commits=False),
-                     InputStep(corpse, ensure=lambda: self.visible(ball + ".on"))]
+                     InputStep(corpse, ensure=before_throw)]
             async def predicate():
-                return self.event("bola", slot=msg["slot"]) and await self.absent(corpse)
+                if not self.sent or self.capture_requests != 1 or self.capture_receipt is None:
+                    return False
+                # The same selector may already identify a new corpse. Its
+                # generation changing also proves the original target is gone.
+                return (epoch != (self.world_generation, self.generations.get(msg["slot"], 0))
+                        or await self.absent(corpse))
+            async def reconcile():
+                # Reconcile only the original confirmed throw. Fresh state or an
+                # inventory change alone cannot authorize a second attempt.
+                if (self.state_revision <= revision_before_click
+                        or time.monotonic() - self.state_seen_at > 5):
+                    return Outcome.UNKNOWN
+                return Outcome.SUCCESS if await predicate() else Outcome.UNKNOWN
         elif t == "team.active":
             target = f'#time .poke-linha[data-id="{token(msg["pokemonId"])}"]'
             # Click the name to avoid nested buttons which remove/move a pokemon.
