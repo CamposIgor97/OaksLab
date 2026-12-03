@@ -85,9 +85,9 @@ Em **Configurar → Captura**, ligue a captura da conta e escolha em quais corpo
 - **Bolas:** marque as que o bot pode usar e escolha se usa primeiro a mais forte (mais chance por corpo) ou a mais barata. Só usa o que já está na mochila; para repor, crie uma regra na aba **Estoque**.
 - Não arremessa no Safari, no Boss, no encontro místico nem na Casa, e fica parado se a automação VIP do jogo ("bola até capturar") estiver ligada, para não arremessar duas vezes.
 - A linha de tarefas no cartão mostra quantas bolas e capturas foram feitas na sessão.
-- A captura vem desligada por padrão e pede confirmação ao ligar.
+- A captura vem desligada por padrão.
 
-> **Captura e risco de banimento.** No jogo, arremessar sozinho é benefício VIP. Sem VIP, deixar o bot arremessar pode ir contra as regras do jogo e a conta pode ser banida. O bot não tenta se esconder: só joga dentro dos limites do próprio jogo (uma bola por corpo, no máximo um arremesso por tique, nada se a automação VIP do jogo já estiver ligada, e espera quando o jogo recusa). Ligar é por sua conta e risco; com VIP, prefira a automação de bolas do próprio jogo.
+> **Regras do jogo.** Os Termos (seção 5, "Automação") permitem automação no jogo, desde que siga as mesmas regras de quem joga na mão: não explorar falhas, não burlar limites (contas por pessoa e por rede, travas do Mercado) e não sobrecarregar o servidor. A captura fica dentro desses limites: uma bola por corpo, no máximo um arremesso por tique, nada se a automação VIP do jogo já estiver ligada, e espera quando o jogo recusa.
 
 ## Fase 3 — modos de objetivo
 
@@ -166,16 +166,14 @@ tests/     testes (`.venv\Scripts\python -m pytest`)
 - Limite de 1 ação por segundo por conta (rajada de 3), e o bot segura as ações por 5 s quando o servidor pede calma.
 - Erros de conta (ban, sessão inválida, limite de contas online na mesma rede) e "aberta em outro lugar" mudam o status do cartão e aparecem no log.
 
-
 ## Economia de captura e reposição
 
 Deck e cartão mostram capturas/arremessos, loot, compras confirmadas, consumo estimado, lucro estimado e variação real do saldo. O tooltip separa bolas, poções e revives e mostra o orçamento de reposição. Compras repõem estoque e não são descontadas duas vezes do lucro estimado.
 
-Em **Captura**, a opção de financiar bolas com o loot aguarda lucro observado suficiente para a próxima bola e uma reserva de cura. Em **Estoque**, proteger o saldo inicial faz as compras usarem apenas o ouro acima do saldo da abertura (ou da reserva configurada, se maior). Preço desconhecido, estado incerto ou falta de confirmação interrompem a sequência. Detalhes, limites e relatório `data/measure/<conta>.session.json`: [economia no guia de acesso](docs/05-access-study.md#captura-reposição-e-economia).
-
+Em **Captura**, a opção de financiar bolas com o loot aguarda lucro observado suficiente para a próxima bola e uma reserva de cura. Em **Estoque**, proteger o saldo inicial faz as compras usarem apenas o ouro acima do saldo da abertura (ou da reserva configurada, se maior). Preço desconhecido, estado incerto ou falta de confirmação interrompem a sequência. Detalhes, limites e relatório `data/measure/<conta>.session.json`: [docs/05-economia-e-reposicao.md](docs/05-economia-e-reposicao.md#captura-reposição-e-economia).
 
 ### Suprimentos por duração e análise da hunt
 
 **Configurar → Estoque** agora permite repor conforme o consumo medido de cada hunt: padrão de 60 min de suprimentos, gatilho em 15 min e margem de 25%. O bot espera juntar orçamento para um lote útil; compras pequenas ficam reservadas à emergência, sempre respeitando reserva e teto horário.
 
-No **Deck** ou cartão, clique em **Analisar hunt** para ver se o loot cobre bolas, poções e revives, comparar hunts observadas e acompanhar quanto tempo cada suprimento dura. O painel mostra quando ainda falta amostra, em vez de chamar qualquer resultado inicial de lucro confiável. Configuração, critérios e limites: [guia de acesso](docs/05-access-study.md#reposição-adaptativa-por-hunt).
+No **Deck** ou cartão, clique em **Analisar hunt** para ver se o loot cobre bolas, poções e revives, comparar hunts observadas e acompanhar quanto tempo cada suprimento dura. O painel mostra quando ainda falta amostra, em vez de chamar qualquer resultado inicial de lucro confiável. Configuração, critérios e limites: [docs/05-economia-e-reposicao.md](docs/05-economia-e-reposicao.md#reposição-adaptativa-por-hunt).

@@ -19,8 +19,7 @@ from typing import Awaitable, Callable
 
 from playwright.async_api import BrowserContext, Page, Playwright, WebSocket
 
-from core.actions import ALLOWED_TYPES, FIELD_RULES
-from core.actions import check_allowed
+from core.actions import ALLOWED_TYPES, FIELD_RULES, check_allowed
 from core.behavior import BehaviorRecorder
 from core.state import GameState
 from core.timing import AccessConfig, ActionKind, TimingContext, TimingPolicy

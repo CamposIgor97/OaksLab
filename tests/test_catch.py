@@ -214,10 +214,7 @@ def check_species(d, species_id):
             item.setCheckState(Qt.Checked)
 
 
-def test_capture_tab_saves_species_choice(qapp, monkeypatch):
-    from PySide6.QtWidgets import QMessageBox
-    asked = []
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a) or QMessageBox.Yes)
+def test_capture_tab_saves_species_choice(qapp):
     d = capture_dialog(InstanceConfig(id="c", name="C"))
     assert set(d.capture_ball_checks) == {1, 2, 3, 4, 5}     # Market + Beast Ball que a conta tem
     d.capture_on.setChecked(True)
@@ -229,20 +226,22 @@ def test_capture_tab_saves_species_choice(qapp, monkeypatch):
     d.capture_ball_checks[5].setChecked(True)
     d.capture_prefer.setCurrentIndex(1)                     # a mais barata
     d._save()
-    assert asked, "ligar a captura pede confirmação do risco"
     cc = d.result_cfg.capture
     assert cc.enabled and cc.targets == "species" and cc.species_ids == [95]
     assert cc.species_until_count and cc.until_count == 2
     assert cc.ball_ids == [1, 5] and cc.prefer == "cheap"
 
 
-def test_capture_tab_refuses_to_enable_without_confirmation(qapp, monkeypatch):
-    from PySide6.QtWidgets import QMessageBox
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.No)
+def test_capture_tab_enables_without_ban_prompt_and_cites_the_terms(qapp, monkeypatch):
+    from PySide6.QtWidgets import QLabel, QMessageBox
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a) or QMessageBox.No)
     d = capture_dialog(InstanceConfig(id="c", name="C"))
     d.capture_on.setChecked(True)
     d._save()
-    assert d.result_cfg is None
+    assert not asked and d.result_cfg.capture.enabled      # os Termos permitem automação: sem alerta de ban
+    notes = " ".join(lab.text() for lab in d.findChildren(QLabel))
+    assert "Termos" in notes and "banida" not in notes
 
 
 def test_capture_tab_needs_a_ball_and_a_species(qapp, monkeypatch):

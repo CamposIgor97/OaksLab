@@ -15,8 +15,9 @@ Alvos:
 - "all": todo corpo (caça shiny / IV).
 - "species": só as espécies escolhidas (opcional: até ter `until_count` capturas de cada).
 
-Risco: no jogo, arremessar sozinho é benefício VIP. Sem VIP, isto pode ir contra as regras do
-jogo e a conta pode ser banida. A captura vem desligada e a tela pede confirmação ao ligar.
+Regras: os Termos do jogo (seção 5, Automação) permitem automação que siga as mesmas regras de
+quem joga na mão. Esta tarefa respeita os limites do jogo: uma bola por corpo, um arremesso por
+tique, nada com a automação VIP do jogo ligada. A captura vem desligada por padrão.
 """
 from __future__ import annotations
 

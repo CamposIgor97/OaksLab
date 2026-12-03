@@ -17,12 +17,11 @@ from ui.formatting import num
 from ui.icons import IconProvider
 from ui.views.mode_tab import ModeTab
 
-CAPTURE_RISK = (
-    "<b>Atenção:</b> no jogo, arremessar pokebola sozinho é benefício VIP. Sem VIP, deixar o bot "
-    "arremessar pode ir contra as regras do jogo e <b>a conta pode ser banida</b>. O bot não se esconde: "
-    "só joga dentro dos limites do próprio jogo (uma bola por corpo, no máximo um arremesso a cada tique, "
-    "nada se a automação VIP do jogo já estiver ligada, e espera quando o jogo recusa). "
-    "Ligar é por sua conta e risco."
+CAPTURE_RULES = (
+    "<b>Regras do jogo:</b> os Termos (seção 5, Automação) permitem automação, desde que siga as mesmas "
+    "regras de quem joga na mão: sem explorar falhas, sem burlar limites e sem sobrecarregar o servidor. "
+    "Por isso a captura fica dentro dos limites do próprio jogo: uma bola por corpo, no máximo um "
+    "arremesso a cada tique, nada se a automação VIP do jogo já estiver ligada, e espera quando o jogo recusa."
 )
 ICON_PX = 32
 
@@ -305,9 +304,9 @@ class InstanceSettingsDialog(QDialog):
                                       "Se faltar preço ou houver desconexão, espera inspeção e reabertura. "
                                       "Não se aplica quando o investimento em Farm XP está ativo.")
         lay.addWidget(self.protect_profit)
-        risk = _note(CAPTURE_RISK)
-        risk.setTextFormat(Qt.RichText)
-        lay.addWidget(risk)
+        rules = _note(CAPTURE_RULES)
+        rules.setTextFormat(Qt.RichText)
+        lay.addWidget(rules)
         lay.addWidget(_note(
             "Uma bola por corpo, como o jogo permite (errou, o corpo some). Só usa bolas que já estão "
             "na mochila; para repor, crie uma regra na aba Estoque."
@@ -622,14 +621,6 @@ class InstanceSettingsDialog(QDialog):
         if problem:
             QMessageBox.warning(self, "Captura", problem)
             return
-        if capture["enabled"] and not c.capture.enabled:
-            answer = QMessageBox.question(
-                self, "Captura",
-                "Sem VIP, arremessar sozinho pode ir contra as regras do jogo e a conta pode ser banida.\n\n"
-                "Ligar a captura nesta conta mesmo assim?",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if answer != QMessageBox.Yes:
-                return
         self.mode_tab.apply(c.mode)
         c.mode.spend_for_xp = self.xp_spending.isChecked()
         c.stock.enabled = self.stock_on.isChecked()

@@ -87,8 +87,7 @@ class BonusConfig(BaseModel):
 class CaptureConfig(BaseModel):
     """Captura (fase 4): uma bola por corpo de selvagem (bot/capture.py).
 
-    No jogo, arremessar sozinho é benefício VIP; sem VIP isto pode ir contra as regras do jogo
-    e a conta pode ser banida. Por isso vem desligada e a tela pede confirmação ao ligar.
+    Vem desligada; os Termos do jogo permitem automação que respeite os limites do jogo.
     """
     enabled: bool = False
     # missing = só espécies com menos de `until_count` capturas na Pokédex

@@ -340,8 +340,7 @@ class Instance:
                 return False
             attempt = self.diagnostics.action(msg, "awaiting_result")
             try:
-                result = (await session.send(msg) if cfg.access.mode == "protocol"
-                          else await session.send(msg, valid=valid))
+                result = await session.send(msg, valid=valid)
             except BaseException:
                 attempt['status'] = 'interrupted'
                 raise

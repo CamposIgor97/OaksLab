@@ -94,7 +94,7 @@ def test_capture_restock_and_potion_cycle_reports_confirmed_costs(tmp_path, monk
     sent = []
 
     class Session:
-        async def send(self, msg):
+        async def send(self, msg, valid=lambda: True):
             sent.append(msg)
             if msg['t'] == 'ball.throw':
                 instance._handle({'t': 'estado', 'estado': {'balls': {'1': 0}}})

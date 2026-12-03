@@ -202,3 +202,58 @@ def test_instance_rechecks_pause_after_rate_limit_wait(make_instance):
         assert sent == []
         await instance.stop()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["unchanged", "hunt_changed", "target_replaced"])
+def test_protocol_capture_rechecks_target_after_session_queue(make_instance, tmp_path, change):
+    from dataclasses import replace
+    from browser.session import BrowserSession
+    from core.instance import Status
+
+    async def scenario():
+        instance = make_instance()
+        instance.cfg.capture.enabled = True
+        instance.cfg.capture.targets = "all"
+        instance.cfg.capture.ball_ids = [1]
+        instance.state = p4.make_state()
+        instance.status = Status.ONLINE
+        sent = []
+
+        class Page:
+            async def evaluate(self, _expression, message):
+                sent.append(message)
+                return {"ok": True}
+
+        class QueuedInput:
+            def __init__(self):
+                self.entered = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def __aenter__(self):
+                self.entered.set()
+                await self.release.wait()
+
+            async def __aexit__(self, *_exc):
+                pass
+
+        session = BrowserSession(tmp_path, "https://game.invalid/app", "chrome",
+            lambda *_args: None, lambda *_args: None,
+            access=instance.cfg.access, state=lambda: instance.state,
+            can_act=lambda: instance.is_online() and instance.cfg.actions_enabled)
+        session.page = Page()
+        session._send_lock = queue = QueuedInput()
+        instance.session = session
+        instance.engine.on_battle_events([p4.spawn(1, 46, "Paras"), p4.death(1, "Paras")])
+        capture = next(task for task in instance.engine.tasks if task.key == "capture")
+        message = {"t": "ball.throw", "ballId": 1, "slot": 1}
+        pending = asyncio.create_task(instance.send(message))
+        await asyncio.wait_for(queue.entered.wait(), timeout=1)
+        if change == "hunt_changed":
+            instance.state.eu["huntSlug"] = "shellder"
+        elif change == "target_replaced":
+            capture.corpses[1] = replace(capture.corpses[1])
+        queue.release.set()
+        assert await asyncio.wait_for(pending, timeout=1) is (change == "unchanged")
+        assert sent == ([message] if change == "unchanged" else [])
+
+    asyncio.run(scenario())
