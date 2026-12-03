@@ -94,7 +94,7 @@ def test_hunt_confirmed_with_menu_left_open_does_not_freeze_input(tmp_path):
                 await state_tick(session, "paras")
             await page.expose_function("huntAttempt", attempt)
             assert (await session.send(HUNT))["ok"]
-            assert await page.locator("#modal").is_visible()
+            assert not await page.locator("#modal").is_visible()
             assert session.interactions.halted is None and state.hunt_slug == "paras"
             assert (await session.send(BALL))["ok"]
             assert sent == [HUNT, BALL] and await page.evaluate("huntClicks") == 1

@@ -37,6 +37,11 @@ class BotRuntime:
     # ---- thread ----
     def start(self) -> None:
         self._thread.start()
+        self.submit(self._publish_initial_diagnostics(), "publicar diagnóstico inicial")
+
+    async def _publish_initial_diagnostics(self) -> None:
+        for instance in self.instances.values():
+            instance._save_observation(force=True)
 
     def _run(self) -> None:
         asyncio.set_event_loop(self.loop)

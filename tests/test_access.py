@@ -15,6 +15,27 @@ from tests import test_fixes as fx
 from tests.test_fixes import make_instance
 
 
+def test_menu_cleanup_cannot_opt_out_of_submission_guards():
+    from browser.interaction import ActionPlan, InputStep, Outcome
+    with pytest.raises(ValueError, match="validate the current plan"):
+        InputStep("#buy", requires_plan=False)
+    async def outcome():
+        return Outcome.SUCCESS
+    with pytest.raises(ValueError, match="cleanup cannot submit"):
+        ActionPlan("buy", "1", [], outcome, cleanup=[InputStep("#buy")])
+
+
+def test_capture_failure_updates_status_without_counting_an_unsent_ball():
+    engine, host, clock, task = p4.setup()
+    async def failed(_msg):
+        return False
+    host.send = failed
+    engine.on_battle_events([p4.spawn(1, 46, "Paras"), p4.death(1, "Paras")])
+    p4.tick(engine, clock)
+    assert "arremesso não concluído" in task.status
+    assert task.throws == 0 and task.corpses[1].attempts == 0 and task.unanswered == 0
+
+
 def test_old_configs_keep_the_protocol_baseline():
     cfg = InstanceConfig(id="c", name="C")
     assert cfg.access.mode == "protocol" and not cfg.access.record_behavior

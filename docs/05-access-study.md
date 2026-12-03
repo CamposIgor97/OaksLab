@@ -171,6 +171,29 @@ O saldo conciliou com loot menos compras, sem lacunas de observação ou custos 
 
 ## Verificação local
 
+### Captura em hunts rápidas
+
+No acesso `browser`, mortes de selvagens e respostas de bola acordam somente a
+tarefa de captura. Uma resposta confirmada pode levar ao próximo corpo sem o
+antigo sono adicional de 3 segundos. As demais tarefas continuam na cadência
+normal, inclusive reposição; uma fila longa de corpos não as impede de rodar.
+O modo `protocol` conserva sua cadência de referência.
+
+Os inputs continuam serializados e passam pelos mesmos controles de orçamento,
+pausa, visibilidade, identidade/validade do alvo e confirmação do resultado.
+`CAPTURE_MIN_INTERVAL_S` mantém ao menos 1,3 s entre o término de um clique de
+bola e o início do próximo input de bola, além do limitador geral. O alvo e a
+pausa são conferidos novamente após essa espera. Resultado desconhecido mantém
+o bloqueio de acesso; a mudança de agendamento não autoriza repetir a bola.
+
+A API inclui `capture.targets_seen` e `capture.expired_unattempted`, além da fila
+e dos resultados pendentes. O segundo contador registra corpos acompanhados que
+expiraram sem uma tentativa confirmada pela camada de acesso; não conta corpos
+descartados pelo filtro de espécies. Compare bolas consumidas e abates da mesma
+amostra de hunt para avaliar cobertura. Cobertura de arremessos é diferente da
+chance de captura. Não há garantia de atingir todos os corpos: latência, ritmo
+de combate e validade dos alvos ainda limitam a fila.
+
 ```powershell
 .venv\Scripts\python -m pytest
 $env:OAKSLAB_BROWSER_TESTS = '1'

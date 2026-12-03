@@ -100,6 +100,8 @@ class CaptureTask(Task):
         self.throws = 0
         self.caught = 0
         self.skipped = 0
+        self.targets_seen = 0
+        self.expired_unattempted = 0
         self.unanswered = 0        # arremessos seguidos sem `bola`; zera com qualquer resposta do jogo
         self._silence_pause = False  # pausado por falta de resposta (para avisar quando o jogo voltar)
 
@@ -125,6 +127,7 @@ class CaptureTask(Task):
             elif k == "morte" and e.get("quem") == "selvagem":
                 slot = _int(e.get("slot"))
                 if slot is not None:
+                    self.targets_seen += 1
                     seen = e.get("_oaks_observed_at")
                     self.corpses[slot] = Corpse(slot, self.slot_species.get(slot), str(e.get("nome") or ""),
                                                expires=seen + CORPSE_S if seen is not None else None)
@@ -206,6 +209,8 @@ class CaptureTask(Task):
             if c.species_id is None:
                 c.species_id = species_by_name(ctx.state, c.name)
             if c.expires <= now:
+                if c.attempts == 0:
+                    self.expired_unattempted += 1
                 self.corpses.pop(c.slot, None)
 
         from bot.modes import busy_elsewhere  # modes importa tasks; aqui evita o ciclo
@@ -252,6 +257,8 @@ class CaptureTask(Task):
             c.attempts += 1
             self.throws += 1
             self.status = f"bola {ball_id} em {c.name or ctx.state.species_name(c.species_id)} · {self._summary()}"
+        else:
+            self.status = "arremesso não concluído; aguardando nova tentativa · " + self._summary()
 
     def _summary(self) -> str:
         bolas = "1 bola" if self.throws == 1 else f"{self.throws} bolas"

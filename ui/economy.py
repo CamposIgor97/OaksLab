@@ -2,6 +2,18 @@
 from ui.formatting import num
 
 
+def restock_text(snapshot: dict) -> str:
+    stock = snapshot.get('restock') or {}
+    if not stock.get('enabled'):
+        return ''
+    if stock.get('budget_blocked'):
+        return 'REPOSIÇÃO BLOQUEADA · ' + stock.get('plan_note', stock.get('status', 'sem orçamento'))
+    if stock.get('policy') == 'xp_investment':
+        return (f"Farm XP · investimento permitido · reserva {num(stock.get('gold_reserve'))} · "
+                f"disponível para suprimentos {num(stock.get('budget'))} ouro")
+    return ''
+
+
 def economy_text(snapshot: dict) -> str:
     access = snapshot.get("access") or {}
     warning = ""
@@ -12,6 +24,9 @@ def economy_text(snapshot: dict) -> str:
         if access.get("recoverable") and action == "ball.throw":
             next_step = "aguardando confirmação tardia do arremesso; sem gastar outra bola"
         warning = f"AÇÕES BLOQUEADAS · {action} sem confirmação · {next_step}\n"
+    stock_line = restock_text(snapshot)
+    if stock_line:
+        warning += stock_line + '\n'
     e = snapshot.get("economy") or {}
     if e.get("start_gold") is None:
         return warning + "Economia: aguardando o saldo da conta"
@@ -43,6 +58,13 @@ def economy_detail(snapshot: dict) -> str:
         f"Gasto reservado/confirmado na última hora: {num(stock.get('spent_last_hour'))} · "
         f"Disponível para reposição: {num(stock.get('budget'))}",
     ]
+    if stock.get('policy') == 'xp_investment':
+        lines.append('Farm XP permite investir em suprimentos até a reserva fixa e o teto por hora; '
+                     'não exige lucro nem preserva o saldo de abertura.')
+    elif stock.get('protect_starting_gold'):
+        lines.append(f"Saldo de abertura protegido. Reserva configurada: {num(stock.get('configured_gold_reserve'))}; "
+                     f"reserva efetiva: {num(stock.get('gold_reserve'))}.")
+    lines.append('Diagnóstico automático: data/measure/<conta>.session.json, atualizado a cada 5 s.')
     for rule in stock.get("rules") or []:
         lines.append(f"{rule['name']}: {rule['have']} em estoque; abaixo de {rule['below']} → {rule['target']}")
     access = snapshot.get("access") or {}

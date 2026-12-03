@@ -1,6 +1,7 @@
 """UI adapter for the public client referenced in docs/04-protocolo-websocket.md.
 
-Selectors verified against app.js v1.503.6 and /app on 2026-12-02.
+Selectors verified against app.js v1.503.6 and /app on 2026-12-02;
+map/modal controls rechecked against the public client on 2026-12-03.
 Frames are observations/acknowledgements only; all actions use BrowserInput.
 """
 from __future__ import annotations
@@ -13,7 +14,7 @@ from typing import Callable
 from browser.interaction import ActionPlan, InputStep, Outcome
 from core.actions import check_allowed
 from core.state import GameState
-from core.timing import ActionKind
+from core.timing import ActionKind, CAPTURE_MIN_INTERVAL_S
 from game.catalog import BALL_SPRITES, DEFAULT_ITEMS, ITEM_DB
 
 
@@ -98,6 +99,39 @@ class PokeIdleUI:
     async def absent(self, selector: str) -> bool:
         return not await self.visible(selector)
 
+    async def debug_snapshot(self, selector: str | None = None) -> dict:
+        """Observe fixed UI signals only; no page text, form values or JS control."""
+        return await self.page.evaluate("""selector => {
+            const visible = el => !!el && el.getClientRects().length > 0
+                && getComputedStyle(el).visibility !== 'hidden'
+                && getComputedStyle(el).display !== 'none';
+            const shown = q => visible(document.querySelector(q));
+            const receivesPointer = el => {
+                if (!visible(el)) return false;
+                const r = el.getBoundingClientRect();
+                const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+                return !!hit && (hit === el || el.contains(hit));
+            };
+            const targets = selector ? [...document.querySelectorAll(selector)] : [];
+            const corpses = [...document.querySelectorAll('#caidos-lista .caido')]
+                .filter(visible).map(el => Number(el.dataset.slot)).filter(Number.isInteger);
+            return {
+                visibility: document.visibilityState,
+                modal_open: shown('#modal'),
+                map_open: shown('#modal') && shown('#mapa-tela'),
+                confirmation_open: shown('#confirmar'),
+                community_popup_open: shown('#discord-popup'),
+                login_visible: shown('input[type="password"]'),
+                visible_corpse_count: corpses.length,
+                visible_corpse_slots: corpses.slice(0, 32),
+                control: selector ? {selector, count: targets.length,
+                    visible: targets.some(visible),
+                    receives_pointer: targets.some(receivesPointer),
+                    enabled: targets.some(el => visible(el) && !el.disabled
+                        && el.getAttribute('aria-disabled') !== 'true')} : null
+            };
+        }""", selector)
+
     async def known_location(self) -> bool:
         """Cross-check merged server state with the public client's location HUD."""
         from bot.modes import busy_elsewhere
@@ -113,9 +147,10 @@ class PokeIdleUI:
         text = (await self.page.locator("#hud-hunt").inner_text()).strip().casefold()
         return text == name or text.startswith(name + " ")
 
-    def close_modal(self):
-        return InputStep("#modal-fechar", ActionKind.MENU,
-                         skip=lambda: self.absent("#modal:not(.hidden)"), commits=False)
+    def close_modal(self, *, map_only=False):
+        modal = "#modal:not(.hidden)" + (":has(#mapa-tela)" if map_only else "")
+        return InputStep(modal + " #modal-fechar", ActionKind.MENU,
+                         skip=lambda: self.absent(modal), commits=False, requires_plan=False)
 
     def menu(self, name: str):
         selector = "#btn-bolsa" if name == "bolsa" else f'.menu-topo button[data-modal="{name}"]'
@@ -141,6 +176,7 @@ class PokeIdleUI:
         steps = []
         predicate = None
         reconcile = None
+        cleanup = []
 
         if t == "ball.throw":
             sprite = BALL_SPRITES.get(msg["ballId"])
@@ -195,6 +231,9 @@ class PokeIdleUI:
                      InputStep('#mapa-modo [data-modo="mapa"]', ActionKind.MENU, commits=False),
                      InputStep("#f-mapa", ActionKind.MENU, "text", "", commits=False),
                      InputStep(target, ensure=before_navigation)]
+            # A combat lock can invalidate the route after opening the map.
+            # Close that map on every completed/aborted route, while active.
+            cleanup = [self.close_modal(map_only=True)]
             async def predicate():
                 return self.state().hunt_slug == msg["slug"] and not self.state().in_center and await self.absent("#modal:not(.hidden)")
             async def reconcile():
@@ -332,5 +371,7 @@ class PokeIdleUI:
 
         # This observed community invitation only hides on close; it sends no game action.
         steps.insert(0, InputStep("#discord-popup-fechar", ActionKind.MENU,
-                                  skip=lambda: self.absent("#discord-popup:not(.hidden)"), commits=False))
-        return ActionPlan(t, json.dumps(msg, sort_keys=True), steps, outcome, valid, reconcile)
+                                  skip=lambda: self.absent("#discord-popup:not(.hidden)"),
+                                  commits=False, requires_plan=False))
+        return ActionPlan(t, json.dumps(msg, sort_keys=True), steps, outcome, valid, reconcile, cleanup,
+                          min_interval_s=CAPTURE_MIN_INTERVAL_S if t == "ball.throw" else 0)

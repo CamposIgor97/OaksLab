@@ -47,6 +47,26 @@ async def success():
     return Outcome.SUCCESS
 
 
+def test_debug_probe_observes_blocking_map_without_input_or_private_page_content():
+    async def scenario():
+        async with browser_page() as page:
+            await page.evaluate("""() => {
+                const modal = document.querySelector('#modal');
+                modal.classList.remove('hidden');
+                modal.style = 'position:fixed;inset:0;z-index:100;background:white';
+                modal.innerHTML = '<div id="mapa-tela">PRIVATE-PAGE-TEXT</div>'
+                    + '<input type="password" value="PRIVATE-PASSWORD">';
+            }""")
+            adapter = PokeIdleUI(page, GameState)
+            before = await page.evaluate("clicks")
+            result = await adapter.debug_snapshot(".caido")
+            assert result["modal_open"] and result["map_open"] and result["login_visible"]
+            assert result["control"]["visible"] and not result["control"]["receives_pointer"]
+            assert result["visible_corpse_count"] == 1 and result["visible_corpse_slots"] == [1]
+            assert "PRIVATE" not in json.dumps(result) and await page.evaluate("clicks") == before
+    asyncio.run(scenario())
+
+
 def test_capture_uses_trusted_input_and_waits_for_visible_result(tmp_path):
     async def scenario():
         async with browser_page() as page:

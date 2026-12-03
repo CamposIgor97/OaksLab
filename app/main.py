@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from core import paths
 from core.config import AppConfig
+from core.debug_api import ensure_started
 from core.runtime import BotRuntime
 from game.catalog import ITEM_DB
 from ui.bridge import QtInstanceListener
@@ -49,7 +50,17 @@ def main() -> int:
     window.showMaximized()
     if cfg.load_problem:
         QMessageBox.warning(window, "Configuração", cfg.load_problem)
-    return app.exec()
+    debug_api = None
+    try:
+        debug_api = ensure_started()
+        logging.getLogger(__name__).info("API de diagnóstico local disponível (data/debug-api.json)")
+    except OSError:
+        logging.getLogger(__name__).exception("não iniciou a API de diagnóstico")
+    try:
+        return app.exec()
+    finally:
+        if debug_api is not None:
+            debug_api.stop()
 
 
 if __name__ == "__main__":

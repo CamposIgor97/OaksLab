@@ -9,6 +9,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+# Existing capture observations report ignored throws below about 1.2 s.
+# Keep a margin even when browser confirmations return immediately.
+CAPTURE_MIN_INTERVAL_S = 1.3
+
 
 class ActionKind(StrEnum):
     NEW_TARGET = "new_target"

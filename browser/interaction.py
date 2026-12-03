@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Awaitable, Callable, Literal
 
@@ -47,6 +47,13 @@ class InputStep:
     # Opt in only for controls with stable semantic identity and a fresh ensure
     # guard (e.g. the same NPC item/quantity). Never for a reused corpse slot.
     refreshable: bool = False
+    # Dismissing a blocking menu remains safe if the selected corpse expires or
+    # combat locks again. The session/pause/visibility guard still applies.
+    requires_plan: bool = True
+
+    def __post_init__(self):
+        if self.commits and not self.requires_plan:
+            raise ValueError("submitting input must validate the current plan")
 
 
 @dataclass
@@ -59,6 +66,15 @@ class ActionPlan:
     # Observe-only recovery, explicitly supplied by each action. Never replay
     # an input here; consumed items still require their original confirmation.
     reconcile: Probe | None = None
+    # Only reversible UI dismissal, never a retry of the requested action.
+    cleanup: list[InputStep] = field(default_factory=list)
+    min_interval_s: float = 0.0
+
+    def __post_init__(self):
+        if any(step.commits for step in self.cleanup):
+            raise ValueError("cleanup cannot submit a game action")
+        if not math.isfinite(self.min_interval_s) or not 0 <= self.min_interval_s <= 60:
+            raise ValueError("invalid minimum input interval")
 
 
 @dataclass(frozen=True)
@@ -175,11 +191,25 @@ class InteractionController:
         self.input = BrowserInput(page, config, self.timing, emit, sleep, clock)
         self._lock = asyncio.Lock()
         self.pending: str | None = None
+        self.pending_started_at: float | None = None
+        self.current_step: str | None = None
+        self.last_failure: dict | None = None
         self.halted: str | None = None
         self._halted_plan: ActionPlan | None = None
         self._last_key: str | None = None
         self._burst = 0
         self.before_input = before_input
+        self._last_submission: dict[str, float] = {}
+
+    async def _before_step(self, plan: ActionPlan, step: InputStep) -> None:
+        if self.before_input is not None:
+            await self.before_input()
+        previous = self._last_submission.get(plan.name)
+        if step.commits and previous is not None and plan.min_interval_s:
+            wait = previous + plan.min_interval_s - self.clock()
+            if wait > 0:
+                await self.sleep(wait)
+        # BrowserInput rechecks pause, visibility and the target after this wait.
 
     @property
     def halted_action(self) -> str | None:
@@ -192,6 +222,26 @@ class InteractionController:
     def _halt(self, plan: ActionPlan, reason: str) -> None:
         self._halted_plan = plan
         self.halted = f"{plan.name}: {reason}"
+
+    def _record_failure(self, plan: ActionPlan, exc: Exception, stage: str) -> None:
+        # Code-owned selector and exception class only; no page text/traffic.
+        self.last_failure = {"at": time.time(), "action": plan.name, "stage": stage,
+                             "selector": self.current_step, "reason": type(exc).__name__}
+        self.emit({"event": "stopped", **self.last_failure})
+
+    async def _cleanup(self, plan: ActionPlan, active: Guard) -> None:
+        for step in plan.cleanup:
+            if not active() or self.input.page.is_closed():
+                break
+            self.current_step = step.selector
+            try:
+                # One bounded attempt. Never bypass a pause or replay a purchase/
+                # throw, even if the original navigation has an unknown outcome.
+                await self.input.perform(step, active, TimingContext(), self.before_input)
+            except (ActionStopped, BrowserError) as exc:
+                if active():
+                    self._record_failure(plan, exc, "cleanup")
+                break
 
     async def _reconcile(self, plan: ActionPlan, active: Guard) -> Outcome:
         if plan.reconcile is None:
@@ -226,13 +276,22 @@ class InteractionController:
             if self.halted:
                 return ActionResult(False, self.halted)
             self.pending = plan.name
+            self.pending_started_at = time.time()
             self.input.dispatched = False
+            cancelled = False
             try:
                 for step in plan.steps:
+                    self.current_step = step.selector
                     for attempt in range(self.config.max_ready_attempts):
                         try:
-                            performed = await self.input.perform(step, lambda: active() and plan.valid(),
-                                TimingContext(plan.key == self._last_key, attempt, self._burst), self.before_input)
+                            performed = await self.input.perform(step,
+                                lambda: active() and (not step.requires_plan or plan.valid()),
+                                TimingContext(plan.key == self._last_key, attempt, self._burst),
+                                lambda: self._before_step(plan, step))
+                            if performed and step.commits:
+                                # The click/key has finished, so this timestamp
+                                # is never earlier than its actual submission.
+                                self._last_submission[plan.name] = self.clock()
                             if performed and self.config.timing.burst_size and self._burst >= self.config.timing.burst_size:
                                 self._burst = 0
                             break
@@ -247,6 +306,7 @@ class InteractionController:
                                 raise
                             await self.sleep(self.timing.delay_ms(ActionKind.RECOVERY,
                                 TimingContext(failures=attempt)) / 1000)
+                self.current_step = None
                 deadline = self.clock() + self.config.outcome_timeout_ms / 1000
                 while True:
                     await self.input.check(active)
@@ -274,6 +334,7 @@ class InteractionController:
                         self._burst = 1
                 return ActionResult(outcome == Outcome.SUCCESS, outcome.value, self.input.dispatched)
             except asyncio.CancelledError:
+                cancelled = True
                 if self.input.dispatched:
                     self._halt(plan, "cancelled after input; inspect before reopening")
                 raise
@@ -281,7 +342,13 @@ class InteractionController:
                 reason = str(exc).splitlines()[0]
                 if self.input.dispatched:
                     self._halt(plan, "interrupted after input; inspect the game and reopen the account")
-                self.emit({"event": "stopped", "action": plan.name, "reason": type(exc).__name__})
+                self._record_failure(plan, exc, "input" if self.current_step else "outcome")
                 return ActionResult(False, self.halted or reason, self.input.dispatched)
             finally:
-                self.pending = None
+                try:
+                    if not cancelled:
+                        await self._cleanup(plan, active)
+                finally:
+                    self.current_step = None
+                    self.pending = None
+                    self.pending_started_at = None
