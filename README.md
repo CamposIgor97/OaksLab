@@ -39,12 +39,15 @@ Em **Configurar → Captura**, ligue a captura da conta e escolha em quais corpo
 | --- | --- |
 | **Só as espécies que faltam na Pokédex** (padrão) | Arremessa só em espécies com menos de N capturas (padrão 1). Assim que captura, para de gastar bola nela. No modo Hunt vale o maior entre N e as "capturas para concluir" da hunt. |
 | **Todo pokemon que derrotar na hunt** | Arremessa em todo corpo, de qualquer espécie. É assim que se caça shiny: o jogo sorteia o shiny em cada arremesso (1 em 24.000), então não dá para ver um shiny antes. |
+| **Só as espécies que eu escolher** | Arremessa só nas espécies marcadas na lista (com filtro por nome). Opcional: parar numa espécie quando ela tiver N capturas. |
 
-- **Uma bola por corpo**, como o jogo permite (errou, o corpo some). Se o jogo não responder ao arremesso, tenta mais uma vez enquanto o corpo existir (30 s).
+- **Uma bola por corpo**, como o jogo permite (errou, o corpo some). Se o jogo não responder ao arremesso, tenta mais uma vez enquanto o corpo existir (30 s). Com 3 arremessos seguidos sem resposta, a captura pausa 1 min, depois 2, 4… até 30 min; a contagem e a espera zeram assim que o jogo responde a um arremesso. Pausa e retomada aparecem no log da conta.
 - **Bolas:** marque as que o bot pode usar e escolha se usa primeiro a mais forte (mais chance por corpo) ou a mais barata. Só usa o que já está na mochila; para repor, crie uma regra na aba **Estoque**.
 - Não arremessa no Safari, no Boss, no encontro místico nem na Casa, e fica parado se a automação VIP do jogo ("bola até capturar") estiver ligada, para não arremessar duas vezes.
 - A linha de tarefas no cartão mostra quantas bolas e capturas foram feitas na sessão.
 - A captura vem desligada por padrão.
+
+> **Regras do jogo.** Os Termos (seção 5, "Automação") permitem automação no jogo, desde que siga as mesmas regras de quem joga na mão: não explorar falhas, não burlar limites (contas por pessoa e por rede, travas do Mercado) e não sobrecarregar o servidor. A captura fica dentro desses limites: uma bola por corpo, no máximo um arremesso por tique, nada se a automação VIP do jogo já estiver ligada, e espera quando o jogo recusa.
 
 ## Fase 3 — modos de objetivo
 
@@ -80,6 +83,8 @@ Clique em **Configurar** no cartão da conta:
 
 ## Fase 0 — roteiro da descoberta (≈15 minutos)
 
+A gravação vem **desligada**. Para gravar, ponha `"record_traffic": true` na conta em `data/config.json` (com o app fechado) e inicie a conta. Desligue de novo quando terminar.
+
 Com a conta **online** no bot, faça à mão, na janela do jogo, o que o bot vai precisar automatizar. Cada clique seu vira um exemplo exato da mensagem que o bot vai enviar:
 
 1. Escolha uma hunt no Mapa e deixe caçar uns 3 minutos.
@@ -93,7 +98,7 @@ Com a conta **online** no bot, faça à mão, na janela do jogo, o que o bot vai
 9. Vá ao Centro Pokemon pelo botão **ir ao Centro** da hunt e volte (não use "desistir do combate": custa XP).
 10. Clique em **Parar**.
 
-A gravação fica em `data/recordings/conta1/` (arquivo `.jsonl` + `.summary.json`). Token, senha, e-mail e o id do aparelho são trocados por `***` antes de gravar. Ela permite confirmar os campos marcados **(verificar)** nos documentos.
+A gravação fica em `data/recordings/conta1/` (arquivo `.jsonl` + `.summary.json`). Campos com cara de segredo ou dado pessoal (token, senha, e-mail, aparelho, código 2FA, sessão…, em qualquer grafia) são trocados por `***` antes de gravar, e texto que não é JSON nunca é gravado. Ela permite confirmar os campos marcados **(verificar)** nos documentos.
 
 ## Estrutura
 
@@ -111,7 +116,20 @@ tests/     testes (`.venv\Scripts\python -m pytest`)
 
 ## Segurança embutida
 
-- O bot só consegue enviar os tipos de mensagem da lista em `core/actions.py`; a mesma lista é checada dentro da página. Compra com diamante, Gemas, chat, transferência de Coins, "desistir do combate" e ações irreversíveis de conta estão bloqueadas.
-- As gravações guardam só a contagem das mensagens de chat, amigos e avisos de outros jogadores, nunca o conteúdo.
+- O bot só consegue enviar os tipos de mensagem da lista em `core/actions.py` (só o que ele usa hoje), e os campos de cada uma passam por regras: compra no Market do NPC só com ouro e no máximo 9.999 por pedido, Prey só a roletada grátis, arremesso só com bola e corpo válidos. Lista e regras são checadas também dentro da página. Compra com diamante, Gemas, Mercado da Comunidade, chat, transferência de Coins, "desistir do combate" e ações irreversíveis de conta estão bloqueadas.
+- Estoque: cada compra só conta como feita quando a quantidade sobe de verdade (ou o jogo manda o evento da compra). O teto por hora usa o que o jogo cobrou e continua valendo depois de reiniciar o app.
+- As gravações guardam só a contagem das mensagens de chat, amigos, DMs, tickets e avisos de outros jogadores, nunca o conteúdo, nos dois sentidos.
 - Limite de 1 ação por segundo por conta (rajada de 3), e o bot segura as ações por 5 s quando o servidor pede calma.
 - Erros de conta (ban, sessão inválida, limite de contas online na mesma rede) e "aberta em outro lugar" mudam o status do cartão e aparecem no log.
+
+## Economia de captura e reposição
+
+Deck e cartão mostram capturas/arremessos, loot, compras confirmadas, consumo estimado, lucro estimado e variação real do saldo. O tooltip separa bolas, poções e revives e mostra o orçamento de reposição. Compras repõem estoque e não são descontadas duas vezes do lucro estimado.
+
+Em **Captura**, a opção de financiar bolas com o loot aguarda lucro observado suficiente para a próxima bola e uma reserva de cura. Em **Estoque**, proteger o saldo inicial faz as compras usarem apenas o ouro acima do saldo da abertura (ou da reserva configurada, se maior). Preço desconhecido, estado incerto ou falta de confirmação interrompem a sequência. Detalhes, limites e relatório `data/measure/<conta>.session.json`: [docs/05-economia-e-reposicao.md](docs/05-economia-e-reposicao.md#captura-reposição-e-economia).
+
+### Suprimentos por duração e análise da hunt
+
+**Configurar → Estoque** agora permite repor conforme o consumo medido de cada hunt: padrão de 60 min de suprimentos, gatilho em 15 min e margem de 25%. O bot espera juntar orçamento para um lote útil; compras pequenas ficam reservadas à emergência, sempre respeitando reserva e teto horário.
+
+No **Deck** ou cartão, clique em **Analisar hunt** para ver se o loot cobre bolas, poções e revives, comparar hunts observadas e acompanhar quanto tempo cada suprimento dura. O painel mostra quando ainda falta amostra, em vez de chamar qualquer resultado inicial de lucro confiável. Configuração, critérios e limites: [docs/05-economia-e-reposicao.md](docs/05-economia-e-reposicao.md#reposição-adaptativa-por-hunt).

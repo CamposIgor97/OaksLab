@@ -17,6 +17,7 @@ from browser.session import find_browser_exe, open_normal_browser
 from ui.bridge import QtInstanceListener
 from ui.views.instance_settings import InstanceSettingsDialog
 from ui.widgets.deck_pane import DeckPane
+from ui.widgets.instance_card import is_running
 from ui.icons import IconProvider
 
 
@@ -135,6 +136,10 @@ class DeckView(QWidget):
     def stop_instance(self, instance_id: str) -> None:
         self.runtime.stop_instance(instance_id)
 
+    def _running(self, instance_id: str) -> bool:
+        """Navegador aberto (também em "erro" e "aberta em outro lugar"): o botão vira Fechar."""
+        return is_running(self._snapshots.get(instance_id))
+
     def select_account(self, instance_id: str) -> None:
         self._selected_id = instance_id
         for account_id, button in self.account_buttons.items():
@@ -142,8 +147,7 @@ class DeckView(QWidget):
 
     def toggle_account(self, instance_id: str) -> None:
         account = self.cfg.instance(instance_id)
-        status = self._status.get(instance_id, "parada")
-        running = status in {"abrindo", "aguardando login", "online", "reconectando"}
+        running = self._running(instance_id)
         if not account.enabled:
             account.enabled = True
             self.panes[instance_id].set_enabled_config(True)
@@ -157,8 +161,7 @@ class DeckView(QWidget):
 
     def _refresh_account_control(self, instance_id: str) -> None:
         account = self.cfg.instance(instance_id)
-        status = self._status.get(instance_id, "parada")
-        running = status in {"abrindo", "aguardando login", "online", "reconectando"}
+        running = self._running(instance_id)
         button = self.account_controls[instance_id]
         icon = (QStyle.StandardPixmap.SP_MediaStop if running
                 else QStyle.StandardPixmap.SP_MediaPlay if account.enabled
@@ -169,9 +172,7 @@ class DeckView(QWidget):
         button.setEnabled(account.enabled or not running)
 
     def manual_login(self, instance_id: str) -> None:
-        if self._status.get(instance_id, "parada") in {
-            "abrindo", "aguardando login", "online", "reconectando",
-        }:
+        if self._running(instance_id):
             future = self.runtime.stop_instance(instance_id)
             self._wait_for_stop_then_login(instance_id, future)
             return
@@ -259,6 +260,7 @@ class DeckView(QWidget):
     def _on_snapshot(self, instance_id: str, snapshot: dict) -> None:
         self._snapshots[instance_id] = snapshot
         self.panes[instance_id].set_snapshot(snapshot)
+        self._refresh_account_control(instance_id)
 
     def _on_browser_window(self, instance_id: str, hwnd) -> None:
         self.panes[instance_id].set_browser_window(hwnd)

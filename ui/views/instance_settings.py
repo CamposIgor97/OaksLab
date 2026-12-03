@@ -7,15 +7,22 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
-    QLabel, QMessageBox, QPushButton, QRadioButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QRadioButton, QScrollArea,
+    QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from core.config import InstanceConfig, StockRule
-from game.catalog import CATEGORY_TITLES, MAX_PER_ORDER, ShopEntry
+from core.config import InstanceConfig, StockRule, AdaptiveStockConfig
+from game.catalog import CATEGORY_TITLES, DEFAULT_BALLS, MAX_PER_ORDER, ShopEntry
 from ui.formatting import num
 from ui.icons import IconProvider
 from ui.views.mode_tab import ModeTab
 
+CAPTURE_RULES = (
+    "<b>Regras do jogo:</b> os Termos (seção 5, Automação) permitem automação, desde que siga as mesmas "
+    "regras de quem joga na mão: sem explorar falhas, sem burlar limites e sem sobrecarregar o servidor. "
+    "Por isso a captura fica dentro dos limites do próprio jogo: uma bola por corpo, no máximo um "
+    "arremesso a cada tique, nada se a automação VIP do jogo já estiver ligada, e espera quando o jogo recusa."
+)
 ICON_PX = 32
 
 
@@ -148,6 +155,12 @@ class InstanceSettingsDialog(QDialog):
     def _have(self, entry: ShopEntry) -> int:
         return int((self.snap.get("inventory") or {}).get(entry.key, 0) or 0)
 
+    def _sync_adaptive_ranges(self, *_):
+        f = self.adaptive_fields
+        f["reorder_minutes"].setMaximum(min(240, f["coverage_minutes"].value() - 1))
+        f["minimum_batch_minutes"].setMaximum(min(240, f["coverage_minutes"].value()))
+        f["emergency_minutes"].setMaximum(min(60, f["reorder_minutes"].value()))
+
     # ------------------------------------------------------------------ Estoque
     def _stock_tab(self) -> QWidget:
         st = self.cfg.stock
@@ -156,6 +169,9 @@ class InstanceSettingsDialog(QDialog):
         self.stock_on = QCheckBox("Repor estoque automaticamente")
         self.stock_on.setChecked(st.enabled)
         lay.addWidget(self.stock_on)
+        self.protect_gold = QCheckBox("Preservar também o saldo de ouro ao abrir a conta")
+        self.protect_gold.setChecked(st.protect_starting_gold)
+        lay.addWidget(self.protect_gold)
         lay.addWidget(_note(
             "Quando a quantidade de um item fica abaixo do mínimo, o bot compra no Market do NPC "
             "até chegar no alvo. Cada compra tem no máximo 9.999 unidades; se faltar mais, ele faz outra."
@@ -175,6 +191,31 @@ class InstanceSettingsDialog(QDialog):
         if gold is not None:
             limits.addWidget(QLabel(f"Ouro agora: <b>{num(gold)}</b>"))
         lay.addLayout(limits)
+
+        self.adaptive_on = QGroupBox("Planejar a reposição pela duração dos suprimentos nesta hunt")
+        self.adaptive_on.setCheckable(True)
+        self.adaptive_on.setChecked(st.adaptive.enabled)
+        coverage = QGridLayout(self.adaptive_on)
+        self.adaptive_fields = {}
+        fields = [("coverage_minutes", "Cobrir", 1440, " min"),
+                  ("reorder_minutes", "Repor quando restarem", 240, " min"),
+                  ("minimum_batch_minutes", "Lote mínimo", 240, " min"),
+                  ("emergency_minutes", "Emergência abaixo de", 60, " min"),
+                  ("cooldown_minutes", "Intervalo mínimo", 240, " min"),
+                  ("safety_pct", "Margem extra", 200, "%")]
+        for i, (key, label, maximum, suffix) in enumerate(fields):
+            field = _spin(getattr(st.adaptive, key), maximum, suffix)
+            field.setMinimum(5 if key == "coverage_minutes" else 0 if key in ("cooldown_minutes", "safety_pct") else 1)
+            self.adaptive_fields[key] = field
+            coverage.addWidget(QLabel(label), i // 3, (i % 3) * 2)
+            coverage.addWidget(field, i // 3, (i % 3) * 2 + 1)
+        self.adaptive_fields["coverage_minutes"].valueChanged.connect(self._sync_adaptive_ranges)
+        self.adaptive_fields["reorder_minutes"].valueChanged.connect(self._sync_adaptive_ranges)
+        self._sync_adaptive_ranges()
+        coverage.addWidget(_note("Usa consumo confirmado desta hunt e Pokémon. Até medir, usa os limites manuais abaixo, "
+            "esperando um lote útil. Com pouco estoque, permite uma reposição de emergência dentro do orçamento. "
+            "Veja quantidades e duração previstas em Analisar hunt."), 2, 0, 1, 6)
+        lay.addWidget(self.adaptive_on)
 
         box = QWidget()
         grid = QGridLayout(box)
@@ -217,52 +258,115 @@ class InstanceSettingsDialog(QDialog):
     # ------------------------------------------------------------------ Captura
     def _capture_tab(self) -> QWidget:
         capture = self.cfg.capture
+        status = {t["key"]: t["status"] for t in self.snap.get("tasks") or []}
         w = QWidget()
         lay = QVBoxLayout(w)
         self.capture_on = QCheckBox("Arremessar bolas nos corpos dos selvagens derrotados")
         self.capture_on.setObjectName("bigCheck")
         self.capture_on.setChecked(capture.enabled)
         lay.addWidget(self.capture_on)
+        self.protect_profit = QCheckBox("Capturar só com loot suficiente para repor os consumíveis")
+        self.protect_profit.setChecked(capture.protect_profit)
+        self.protect_profit.setToolTip("Espera o loot cobrir o consumo confirmado, a próxima bola e mais duas poções. "
+                                      "Se faltar preço ou houver desconexão, espera inspeção e reabertura.")
+        lay.addWidget(self.protect_profit)
+        rules = _note(CAPTURE_RULES)
+        rules.setTextFormat(Qt.RichText)
+        lay.addWidget(rules)
         lay.addWidget(_note(
             "Uma bola por corpo, como o jogo permite (errou, o corpo some). Só usa bolas que já estão "
             "na mochila; para repor, crie uma regra na aba Estoque."
         ))
+        if "capture" in status:
+            s = QLabel(f"Agora: {status['capture']}")
+            s.setObjectName("statusLine")
+            lay.addWidget(s)
 
         targets = QGroupBox("Em quais corpos")
         tl = QVBoxLayout(targets)
-        self.capture_missing = QRadioButton("Só as espécies que faltam na Pokédex: até ter")
+        self.capture_missing = QRadioButton("Só as espécies que faltam na Pokédex")
         self.capture_all = QRadioButton("Todo pokemon que derrotar na hunt (também serve para caçar shiny)")
+        self.capture_species = QRadioButton("Só as espécies que eu escolher")
         group = QButtonGroup(targets)
-        group.addButton(self.capture_missing)
-        group.addButton(self.capture_all)
-        (self.capture_all if capture.targets == "all" else self.capture_missing).setChecked(True)
-        self.capture_until = _spin(capture.until_count, 999, " captura(s)")
-        self.capture_until.setMinimum(1)
-        row = QHBoxLayout()
-        row.addWidget(self.capture_missing)
-        row.addWidget(self.capture_until)
-        row.addStretch(1)
-        tl.addLayout(row)
-        tl.addWidget(_note("No modo Hunt vale o maior entre este número e as capturas para concluir a hunt."))
+        for rb in (self.capture_missing, self.capture_all, self.capture_species):
+            group.addButton(rb)
+        {"all": self.capture_all, "species": self.capture_species}.get(
+            capture.targets, self.capture_missing).setChecked(True)
+        tl.addWidget(self.capture_missing)
         tl.addWidget(self.capture_all)
         tl.addWidget(_note(
             "O shiny é sorteado em cada arremesso (1 em 24.000), antes de saber se a bola pega; não dá para "
             "ver um shiny antes. Caçar shiny é arremessar em todo corpo: numa hunt rápida são ~1.000 bolas por hora."
         ))
-        self.capture_missing.toggled.connect(self.capture_until.setEnabled)
-        self.capture_until.setEnabled(capture.targets != "all")
-        lay.addWidget(targets)
+        tl.addWidget(self.capture_species)
+
+        self.species_box = QWidget()
+        sp = QVBoxLayout(self.species_box)
+        sp.setContentsMargins(24, 2, 0, 0)
+        species = self.snap.get("species") or []
+        listed = {int(s["id"]) for s in species}
+        self._hidden_species = [i for i in capture.species_ids if i not in listed]
+        self.species_filter = QLineEdit()
+        self.species_filter.setPlaceholderText("Filtrar espécies…")
+        self.species_filter.setClearButtonEnabled(True)
+        self.species_list = QListWidget()
+        self.species_list.setMinimumHeight(160)
+        for s in sorted(species, key=lambda s: str(s.get("nome") or "").casefold()):
+            text = str(s.get("nome") or f"#{s['id']}") + ("   · já capturado" if s.get("caught") else "")
+            item = QListWidgetItem(text)
+            item.setData(Qt.UserRole, int(s["id"]))
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if int(s["id"]) in capture.species_ids else Qt.Unchecked)
+            self.species_list.addItem(item)
+        self.species_filter.textChanged.connect(self._filter_species)
+        sp.addWidget(self.species_filter)
+        sp.addWidget(self.species_list, 1)
+        if not species:
+            sp.addWidget(_note("A lista de espécies aparece quando a conta estiver online."))
+        if self._hidden_species:
+            sp.addWidget(_note(f"Mais {len(self._hidden_species)} espécie(s) escolhida(s) antes "
+                               "que não estão na lista agora continuam valendo."))
+        self.species_until = QCheckBox("Parar numa espécie escolhida quando ela chegar no limite abaixo")
+        self.species_until.setChecked(capture.species_until_count)
+        sp.addWidget(self.species_until)
+        tl.addWidget(self.species_box, 1)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Limite: até ter"))
+        self.capture_until = _spin(capture.until_count, 999, " captura(s)")
+        self.capture_until.setMinimum(1)
+        row.addWidget(self.capture_until)
+        row.addWidget(QLabel("de cada espécie"))
+        row.addStretch(1)
+        tl.addLayout(row)
+        tl.addWidget(_note("No modo Hunt vale o maior entre este número e as capturas para concluir a hunt."))
+        lay.addWidget(targets, 1)
 
         balls_box = QGroupBox("Bolas")
         bl = QVBoxLayout(balls_box)
         self.capture_ball_checks: dict[int, QCheckBox] = {}
+        inv = self.snap.get("inventory") or {}
         balls = [entry for entry in self.shop if entry.category == "ball"]
         if not balls:
             bl.addWidget(_note("O catálogo de bolas aparece quando a conta estiver online."))
         for entry in balls:
-            cb = QCheckBox(f"{entry.name} · {num(entry.price)} ouro na loja")
+            have = inv.get(f"ball:{entry.id}")
+            cb = QCheckBox(f"{entry.name} · {num(entry.price)} ouro na loja"
+                           + (f" · tenho {num(have)}" if have is not None else ""))
             cb.setChecked(entry.id in capture.ball_ids)
             self.capture_ball_checks[entry.id] = cb
+            bl.addWidget(cb)
+        names = {int(b["id"]): b["nome"] for b in DEFAULT_BALLS}
+        names[5] = "Beast Ball"
+        for key, qty in sorted(inv.items()):   # bolas que a conta tem e o Market não vende
+            if not (key.startswith("ball:") and key[5:].isdigit() and qty):
+                continue
+            bid = int(key[5:])
+            if bid in self.capture_ball_checks:
+                continue
+            cb = QCheckBox(f"{names.get(bid, f'Bola #{bid}')} · fora da loja · tenho {num(qty)}")
+            cb.setChecked(bid in capture.ball_ids)
+            self.capture_ball_checks[bid] = cb
             bl.addWidget(cb)
         prefer_row = QHBoxLayout()
         prefer_row.addWidget(QLabel("Com mais de uma marcada, usar primeiro:"))
@@ -278,14 +382,61 @@ class InstanceSettingsDialog(QDialog):
             "Se a preferida acabar, usa a próxima marcada."
         ))
         lay.addWidget(balls_box)
-        lay.addStretch(1)
 
-        def _toggle(on: bool) -> None:
-            for widget in (targets, balls_box):
-                widget.setEnabled(on)
-        self.capture_on.toggled.connect(_toggle)
-        _toggle(capture.enabled)
+        def refresh(*_):
+            on = self.capture_on.isChecked()
+            targets.setEnabled(on)
+            balls_box.setEnabled(on)
+            self.species_box.setEnabled(self.capture_species.isChecked())
+            self.capture_until.setEnabled(self.capture_missing.isChecked() or (
+                self.capture_species.isChecked() and self.species_until.isChecked()))
+        for signal in (self.capture_on.toggled, self.capture_missing.toggled, self.capture_all.toggled,
+                       self.capture_species.toggled, self.species_until.toggled):
+            signal.connect(refresh)
+        refresh()
         return w
+
+    def _filter_species(self, text: str) -> None:
+        needle = text.strip().casefold()
+        for i in range(self.species_list.count()):
+            item = self.species_list.item(i)
+            item.setHidden(bool(needle) and needle not in item.text().casefold())
+
+    def _capture_values(self) -> dict:
+        """O que a aba Captura salva (sem tocar em self.cfg até tudo estar válido)."""
+        cur = self.cfg.capture
+        if self.capture_all.isChecked():
+            targets = "all"
+        elif self.capture_species.isChecked():
+            targets = "species"
+        else:
+            targets = "missing"
+        species = [self.species_list.item(i).data(Qt.UserRole) for i in range(self.species_list.count())
+                   if self.species_list.item(i).checkState() == Qt.Checked]
+        ball_ids = list(cur.ball_ids)
+        if self.capture_ball_checks:   # offline o catálogo não aparece: mantém as bolas escolhidas
+            ball_ids = [i for i, cb in self.capture_ball_checks.items() if cb.isChecked()]
+            ball_ids += [i for i in cur.ball_ids if i not in self.capture_ball_checks]  # fora da lista agora
+        return {
+            "enabled": self.capture_on.isChecked(),
+            "protect_profit": self.protect_profit.isChecked(),
+            "targets": targets,
+            "until_count": self.capture_until.value(),
+            "species_ids": sorted({int(i) for i in species} | set(self._hidden_species)),
+            "species_until_count": self.species_until.isChecked(),
+            "ball_ids": ball_ids,
+            "prefer": self.capture_prefer.currentData() or "strong",
+        }
+
+    @staticmethod
+    def _capture_problem(v: dict) -> str | None:
+        if not v["enabled"]:
+            return None
+        if not v["ball_ids"]:
+            return "Marque pelo menos uma bola para a captura."
+        if v["targets"] == "species" and not v["species_ids"]:
+            return "Escolha pelo menos uma espécie (ou mude para outra opção)."
+        return None
 
     # ------------------------------------------------------------------ Automações
     def _automation_tab(self) -> QWidget:
@@ -431,18 +582,21 @@ class InstanceSettingsDialog(QDialog):
         if problem:
             QMessageBox.warning(self, "Modo", problem)
             return
+        capture = self._capture_values()
+        problem = self._capture_problem(capture)
+        if problem:
+            QMessageBox.warning(self, "Captura", problem)
+            return
         self.mode_tab.apply(c.mode)
         c.stock.enabled = self.stock_on.isChecked()
+        c.stock.adaptive = AdaptiveStockConfig(enabled=self.adaptive_on.isChecked(),
+            **{key: field.value() for key, field in self.adaptive_fields.items()})
         c.stock.gold_reserve = self.gold_reserve.value()
+        c.stock.protect_starting_gold = self.protect_gold.isChecked()
         c.stock.max_spend_per_hour = self.max_hour.value()
         c.stock.rules = [r for r in (row.rule() for row in self.stock_rows) if r is not None]
 
-        c.capture.enabled = self.capture_on.isChecked()
-        c.capture.targets = "all" if self.capture_all.isChecked() else "missing"
-        c.capture.until_count = self.capture_until.value()
-        c.capture.prefer = self.capture_prefer.currentData()
-        if self.capture_ball_checks:   # offline o catálogo não aparece: mantém as bolas escolhidas
-            c.capture.ball_ids = [i for i, cb in self.capture_ball_checks.items() if cb.isChecked()]
+        c.capture = c.capture.model_validate(capture)
 
         a = c.automation
         a.manage = self.auto_manage.isChecked()

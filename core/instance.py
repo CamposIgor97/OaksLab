@@ -11,6 +11,7 @@ import logging
 import time
 from enum import Enum
 from typing import Callable, Protocol
+from types import SimpleNamespace
 
 from playwright.async_api import Playwright
 
@@ -18,12 +19,17 @@ from bot.engine import BotEngine
 from bot.meter import HuntMeter
 from bot.modes import ModeTask, ranking_request
 from bot.planner import Choice, Planner, potions_available
+from bot.tasks import default_tasks
 from browser.session import BrowserSession
 from core import paths
 from core.actions import ActionRejected, RateLimiter, check_allowed
 from core.config import AppConfig, InstanceConfig
 from core.recorder import TrafficRecorder
 from core.session_stats import SessionStats
+from core.economy import SessionEconomy
+from core.hunt_economy import HuntEconomy
+from bot.restock import adaptive_demands
+from core.fileio import write_text_atomic
 from core.state import GameState
 from game.catalog import ITEM_DB, ShopEntry, build_shop
 from game.species import SPECIES_DB
@@ -64,6 +70,14 @@ def _npc_price(item_id: int) -> int:
     return int((ITEM_DB.items.get(int(item_id)) or {}).get("npcPrice") or 0)
 
 
+def _open_error(exc: Exception) -> str:
+    error = str(exc)
+    if "target page, context or browser has been closed" in error.lower():
+        return ("o perfil do Chrome desta conta parece aberto em outra janela. Feche todas as janelas "
+                "do Login normal e tente Abrir novamente.")
+    return f"não abriu o navegador: {error}"
+
+
 class Instance:
     SNAPSHOT_INTERVAL = 0.5  # s — a interface não precisa de mais que 2 atualizações por segundo
     RANKING_EVERY_S = 60.0   # recalcula o ranking de hunts (antes, se o time/nível/modo mudar)
@@ -79,6 +93,9 @@ class Instance:
         self.status_detail = ""
         self.state = GameState()
         self.stats = SessionStats()
+        self.economy = SessionEconomy(self._replacement_price)
+        self._economy_saved_at = 0.0
+        self._demand_cache = None
         self.limiter = RateLimiter(cfg.actions_per_second, cfg.actions_burst)
         self.recorder: TrafficRecorder | None = None
         self.session: BrowserSession | None = None
@@ -87,10 +104,14 @@ class Instance:
         self._snapshot_pending = False
         self._started_at: float | None = None
         self._tasks: set[asyncio.Task] = set()
+        self._background: set[asyncio.Task] = set()
+        self._lock = asyncio.Lock()
+        self._send_lock = asyncio.Lock()
         self._shop_cache: tuple[int, list[ShopEntry]] | None = None
-        self.engine = BotEngine(self)
+        self.engine = BotEngine(self, default_tasks(spend_path=paths.MEASURE_DIR / f"{cfg.id}.spend.json"))
         # fase 3: medição real por hunt × pokemon e ranking de hunts
         self.meter = HuntMeter(paths.MEASURE_DIR / f"{cfg.id}.json", price_of=_npc_price)
+        self.hunt_economy = HuntEconomy(paths.MEASURE_DIR / f"{cfg.id}.hunts.json", self._replacement_price)
         self.planner = Planner()
         self.ranking: list[Choice] = []
         self.ranking_metric = "xp"
@@ -102,46 +123,63 @@ class Instance:
         return self.cfg.id
 
     # ---------------- ciclo de vida ----------------
+    # - "navegador aberto" é `self.session is not None`; a interface mostra Parar/Iniciar por isso
+    #   (em "erro" ou "aberta em outro lugar" o navegador pode continuar aberto).
+    # - start() só abre se não houver sessão; stop() fecha a sessão em qualquer estado.
+    # - Callbacks de uma sessão que já não é a atual são ignorados.
+    # - self._lock serializa abrir e fechar o navegador: o perfil aceita um Chrome por vez.
+    @property
+    def browser_open(self) -> bool:
+        return self.session is not None
+
     async def start(self, pw: Playwright, host_hwnd: int | None = None) -> None:
-        if self.status not in (Status.STOPPED, Status.ERROR, Status.SESSION_ELSEWHERE):
+        if self.session is not None or self.status not in (Status.STOPPED, Status.ERROR, Status.SESSION_ELSEWHERE):
             return
         self.state = GameState()
         self.stats = SessionStats()
+        self.economy = SessionEconomy(self._replacement_price)
+        self._economy_saved_at = 0.0
         self.stats.reset()
+        self.meter.pause()
         self._started_at = time.time()
-        self._set_status(Status.STARTING)
-        if self.cfg.record_traffic:
-            self.recorder = TrafficRecorder(paths.recordings_dir(self.id), self.cfg.record_max_per_type)
-            path = self.recorder.open()
-            self._log(f"gravando tráfego em {path.name}")
-        self.session = BrowserSession(
+        session = BrowserSession(
             profile_dir=paths.profile_dir(self.id),
             url=self.app_cfg.game_url,
             channel=self.app_cfg.browser_channel,
-            on_frame=self._on_frame,
-            on_event=self._on_hook_event,
+            on_frame=lambda direction, payload: self._on_frame(session, direction, payload),
+            on_event=lambda kind, data: self._on_hook_event(session, kind, data),
             headless=self.headless,
             host_hwnd=host_hwnd,
             on_browser_window=lambda hwnd: getattr(
                 self.listener, "on_browser_window", lambda *_args: None
             )(self.id, hwnd),
+            can_act=lambda: (self.session is session and self.is_online() and self.cfg.actions_enabled
+                             and self.state.welcomed),
         )
-        try:
-            await self.session.start(pw, on_closed=self._on_browser_closed)
-            await self.session.set_zoom(self._zoom_percent)
-        except Exception as exc:  # navegador não abriu
-            log.exception("falha ao abrir navegador")
-            self._close_recorder()
-            error = str(exc)
-            if "target page, context or browser has been closed" in error.lower():
-                detail = (
-                    "o perfil do Chrome desta conta parece aberto em outra janela. Feche todas as janelas "
-                    "do Login normal e tente Abrir novamente."
-                )
-            else:
-                detail = f"não abriu o navegador: {error}"
-            self._set_status(Status.ERROR, detail)
-            return
+        self.session = session
+        self._set_status(Status.STARTING)
+        async with self._lock:  # espera um fechamento anterior terminar
+            if self.session is not session:
+                return  # pediram para parar enquanto esperava
+            try:
+                if self.cfg.record_traffic:
+                    self._close_recorder()
+                    self.recorder = TrafficRecorder(paths.recordings_dir(self.id), self.cfg.record_max_per_type)
+                    path = self.recorder.open()
+                    self._log(f"gravando tráfego em {path.name}")
+                await session.start(pw, on_closed=lambda: self._on_browser_closed(session))
+                await session.set_zoom(self._zoom_percent)
+            except Exception as exc:  # navegador não abriu (ou abriu e a página não carregou)
+                log.exception("falha ao abrir navegador")
+                await self._close_session(session)
+                if self.session is session:
+                    self.session = None
+                    self._close_recorder()
+                    self._set_status(Status.ERROR, _open_error(exc))
+                return
+            if self.session is not session:
+                await self._close_session(session)  # stop() chegou durante a abertura
+                return
         self._set_status(Status.WAITING_LOGIN, "faça login na janela do jogo, se pedir")
         self._spawn(self._heartbeat())
         self._spawn(asyncio.to_thread(ITEM_DB.ensure_loaded))
@@ -149,28 +187,49 @@ class Instance:
         self._spawn(self._planner_loop())
 
     async def stop(self) -> None:
-        for task in list(self._tasks):
-            task.cancel()
-        self.meter.save(force=True)
-        if self.session is not None:
-            session, self.session = self.session, None
-            try:
-                await session.stop()
-            except Exception:
-                log.exception("erro ao fechar navegador")
-        self._close_recorder()
-        self._set_status(Status.STOPPED)
+        session, self.session = self.session, None
+        await self._teardown(session, Status.STOPPED)
 
-    def _on_browser_closed(self) -> None:
+    def report_error(self, detail: str) -> None:
+        """Erro antes de existir navegador (ex.: o Playwright não iniciou)."""
         if self.session is None:
-            return  # fechamento pedido por nós
-        self.session = None
-        for task in list(self._tasks):
+            self._set_status(Status.ERROR, detail)
+
+    async def _teardown(self, session: BrowserSession | None, status: Status, detail: str = "") -> None:
+        """Fecha `session` (já tirada de self.session por quem chamou) e tudo que dependia dela."""
+        tasks = list(self._tasks)
+        for task in tasks:
             task.cancel()
+        if tasks:  # espera terminarem: nada da sessão velha pode estar no meio de um envio
+            await asyncio.gather(*tasks, return_exceptions=True)
         self.meter.save(force=True)
-        self._close_recorder()
+        self.meter.pause()
+        self.hunt_economy.pause()
+        self.hunt_economy.save(force=True)
+        self.economy.tick()
+        self._save_observation(force=True)
+        async with self._lock:
+            if session is not None:
+                await self._close_session(session)
+            self._close_recorder()
+        if self.session is None:  # ninguém abriu de novo enquanto fechava
+            self._set_status(status, detail)
+            self._request_snapshot(force=True)
+            self._save_observation(force=True)
+
+    @staticmethod
+    async def _close_session(session: BrowserSession) -> None:
+        try:
+            await session.stop()
+        except Exception:
+            log.exception("erro ao fechar navegador")
+
+    def _on_browser_closed(self, session: BrowserSession) -> None:
+        if self.session is not session:
+            return  # fechamento pedido por nós, ou de uma sessão antiga
+        self.session = None  # já: os avisos de "fechou" da aba e do contexto chegam juntos
         self._log("janela do jogo foi fechada")
-        self._set_status(Status.STOPPED)
+        self._detach(self._teardown(session, Status.STOPPED))
 
     # ---------------- configuração e dados para o motor ----------------
     def update_config(self, cfg: InstanceConfig) -> None:
@@ -178,6 +237,8 @@ class Instance:
         if cfg.mode != self.cfg.mode:
             self._ranking_sig = None  # modo mudou: refaz o ranking no próximo ciclo
         self.cfg = cfg
+        if self.is_online():
+            self.hunt_economy.observe(self.state, self.cfg)
         self.limiter.rate = max(cfg.actions_per_second, 0.05)
         self.limiter.burst = max(cfg.actions_burst, 1)
         self._request_snapshot(force=True)
@@ -206,29 +267,74 @@ class Instance:
         except ActionRejected as exc:
             self._log(f"bloqueado: {exc}")
             return False
-        if self.session is None or self.status != Status.ONLINE:
-            self._log(f"não enviado (instância {self.status.value}): {msg.get('t')}")
-            return False
-        await self.limiter.acquire()
-        result = await self.session.send(msg)
-        if not result.get("ok"):
-            self._log(f"falhou {msg.get('t')}: {result.get('erro')}")
-            return False
-        return True
+        async with self._send_lock:
+            session, cfg = self.session, self.cfg
+            if session is None or not self.is_online() or not cfg.actions_enabled or not self.state.welcomed:
+                self._log(f"não enviado (instância {self.status.value}): {msg.get('t')}")
+                return False
+            capture = next((t for t in self.engine.tasks if t.key == "capture"), None)
+            corpse = capture.corpses.get(msg.get("slot")) if capture and msg["t"] == "ball.throw" else None
+            hunt = self.state.hunt_slug
+
+            def valid():
+                if self.session is not session or not self.is_online() or self.cfg is not cfg or not cfg.actions_enabled:
+                    return False
+                from bot.capture import game_auto_ball
+                from bot.modes import busy_elsewhere, hunt_switch_free
+                if msg["t"] in ("hunt.select", "team.active", "centro.ir"):
+                    if self.state.hunt_slug != hunt or busy_elsewhere(self.state):
+                        return False
+                    if msg["t"] == "hunt.select":
+                        target = self.state.hunt(msg["slug"])
+                        return bool(target and (self.state.level or 0) >= target.get("nivel", 0) and hunt_switch_free(self.state)[0])
+                    if msg["t"] == "team.active":
+                        from bot.planner import can_use_pokemon
+                        pokemon = self.state.pokemon(msg["pokemonId"])
+                        return bool(pokemon and pokemon.get("slot") is not None and can_use_pokemon(pokemon, self.state.level))
+                if msg["t"] == "shop.buy":
+                    if cfg.stock.adaptive.enabled and self.state.hunt_slug != hunt:
+                        return False
+                    stock = next(t for t in self.engine.tasks if t.key == "stock")
+                    orders, _ = stock.plan(self.shop(), self.effective_config().stock, self.state.balls,
+                        self.state.items, self.state.gold or 0, time.monotonic(), self.restock_demands(), mutate=False)
+                    return any(o.entry.kind == msg["kind"] and o.entry.id == msg["id"] and 0 < msg["qty"] <= o.qty for o in orders)
+                if msg["t"] != "ball.throw":
+                    return True
+                return (cfg.capture.enabled and (not cfg.capture.protect_profit or self.capture_affordable(msg["ballId"]))
+                        and corpse is not None and capture.corpses.get(msg["slot"]) is corpse
+                        and self.state.hunt_slug == hunt and self.state.balls.get(msg["ballId"], 0) > 0
+                        and not game_auto_ball(self.state) and not busy_elsewhere(self.state)
+                        and (corpse.expires is None or corpse.expires > time.monotonic())
+                        and capture.wanted(SimpleNamespace(cfg=cfg, state=self.state, now=time.monotonic()), corpse.species_id))
+
+            await self.limiter.acquire()
+            if not valid():
+                return False
+            result = await session.send(msg, valid=valid)
+            if not result.get("ok"):
+                self._log(f"falhou {msg.get('t')}: {result.get('erro')}")
+                return False
+            return True
 
     # ---------------- mensagens do jogo ----------------
-    def _on_frame(self, direction: str, payload: str | bytes) -> None:
-        if self.recorder is not None:
-            self.recorder.record(direction, payload)
-        if direction != "in" or isinstance(payload, bytes):
+    def _on_frame(self, session: BrowserSession, direction: str, payload: str | bytes) -> None:
+        # Chamado pelo Playwright: um erro aqui não pode escapar (o Playwright guarda a exceção
+        # do listener e a levanta na próxima chamada, inclusive de outra conta).
+        if self.session is not session:
             return
         try:
-            msg = json.loads(payload)
-        except json.JSONDecodeError:
-            return
-        if not isinstance(msg, dict):
-            return
-        self._handle(msg)
+            if self.recorder is not None:
+                self.recorder.record(direction, payload)
+            if direction != "in" or isinstance(payload, bytes):
+                return
+            try:
+                msg = json.loads(payload)
+            except json.JSONDecodeError:
+                return
+            if isinstance(msg, dict):
+                self._handle(msg)
+        except Exception:
+            log.exception("[%s] mensagem do jogo ignorada", self.id)
 
     def _handle(self, msg: dict) -> None:
         t = msg.get("t")
@@ -242,6 +348,8 @@ class Instance:
                 self._location_changed()
         elif t == "batalha":
             events = msg.get("ev") or []
+            self.economy.on_events(events)
+            self.hunt_economy.on_events(events)
             self.stats.on_battle_events(events)
             self.meter.on_battle_events(events)
             self._notable_events(events)
@@ -253,6 +361,8 @@ class Instance:
             self.engine.on_message(msg)
 
     def _location_changed(self) -> None:
+        self.economy.observe_balance(self.state.gold)
+        self.hunt_economy.observe(self.state, self.cfg)
         self.stats.set_location(self.state.hunt_slug, self.state.in_center)
         self.meter.observe(self.state)
         self._request_snapshot()
@@ -277,7 +387,8 @@ class Instance:
                 self._log(f"compra: {e.get('qtd')} {e.get('nome')} por {e.get('gasto')} ouro")
 
     def _on_server_error(self, msg: dict) -> None:
-        chave = msg.get("chave") or ""
+        chave = msg.get("chave")
+        chave = chave if isinstance(chave, str) else ""
         texto = str(msg.get("msg") or chave)
         if chave in FATAL_ERROR_KEYS:
             self._set_status(Status.ERROR, FATAL_ERROR_KEYS[chave])
@@ -289,27 +400,53 @@ class Instance:
         self._log(f"aviso do jogo: {texto}")
         self.engine.on_server_error(chave, texto)
 
-    def _on_hook_event(self, kind: str, data: dict) -> None:
-        if kind == "embed-failed":
-            self._log("não foi possível embutir a janela do jogo; ela pode ter aberto fora do deck")
-        elif kind == "ws-close":
-            code = data.get("code")
-            if code == WS_CLOSE_REPLACED:
-                self._set_status(Status.SESSION_ELSEWHERE, "a conta foi aberta em outro lugar; o bot não retoma sozinho")
-            elif self.status == Status.ONLINE:
-                self._set_status(Status.RECONNECTING, f"conexão caiu (código {code}); o jogo reconecta sozinho")
-        elif kind == "ws-open" and self.status == Status.RECONNECTING:
-            self._log("conexão reaberta, aguardando estado")
+    def _on_hook_event(self, session: BrowserSession, kind: str, data: dict) -> None:
+        if self.session is not session:
+            return
+        try:
+            data = data if isinstance(data, dict) else {}
+            if kind == "embed-failed":
+                self._log("não foi possível embutir a janela do jogo; ela pode ter aberto fora do deck")
+            elif kind == "ws-close":
+                code = data.get("code")
+                if code == WS_CLOSE_REPLACED:
+                    self._set_status(Status.SESSION_ELSEWHERE,
+                                     "a conta foi aberta em outro lugar; o bot não retoma sozinho")
+                elif self.status == Status.ONLINE:
+                    self._set_status(Status.RECONNECTING, f"conexão caiu (código {code}); o jogo reconecta sozinho")
+            elif kind == "ws-open" and self.status == Status.RECONNECTING:
+                self._log("conexão reaberta, aguardando estado")
+            elif kind == "page-crash":
+                self._set_status(Status.ERROR, "a aba do jogo travou; clique em Parar e depois em Iniciar")
+        except Exception:
+            log.exception("[%s] evento do navegador ignorado", self.id)
 
     # ---------------- interface ----------------
     async def _heartbeat(self) -> None:
         while True:
             await asyncio.sleep(1.0)
+            try:
+                self._pulse()
+            except Exception:
+                log.exception("[%s] erro no pulso da instância", self.id)
+
+    def _pulse(self) -> None:
+        # Tempo de hunt e medição só contam com a conta online: desconectada (ou jogando
+        # em outro lugar), o estado guardado é velho e somaria horas sem abates.
+        if self.status == Status.ONLINE and self.state.welcomed:
             self.stats.tick()
-            if self.state.welcomed:
-                self.meter.observe(self.state)
-                self.meter.save()
-            self._request_snapshot()
+            self.economy.tick()
+            self.hunt_economy.observe(self.state, self.cfg)
+            self.hunt_economy.save()
+            self.meter.observe(self.state)
+            self.meter.save()
+        else:
+            self.stats.pause()
+            self.meter.pause()
+            self.economy.pause()
+            self.hunt_economy.pause()
+        self._save_observation()
+        self._request_snapshot()
 
     # ---------------- ranking de hunts (fase 3) ----------------
     async def _planner_loop(self) -> None:
@@ -361,6 +498,7 @@ class Instance:
         return {
             "status": self.status.value,
             "detail": self.status_detail,
+            "browser_open": self.browser_open,
             "nick": s.nick,
             "level": s.level,
             "gold": s.gold,
@@ -377,6 +515,8 @@ class Instance:
                 "shiny": bool(active.get("shiny")),
             } if active else None,
             "team_size": len(s.team),
+            # espécies das hunts e o que já foi capturado (a aba Captura mostra para escolher)
+            "species": [{"id": sid, "nome": nome, "caught": s.caught(sid) > 0} for sid, nome in s.species_list()],
             "pokemons": len(s.pokemons),
             "hunting_seconds": self.stats.total.seconds,
             "kills": self.stats.total.kills,
@@ -386,6 +526,9 @@ class Instance:
             "knockouts": self.stats.total.knockouts,
             "xp_lost": self.stats.total.xp_lost,
             "actions_enabled": self.cfg.actions_enabled,
+            "economy": self.economy.snapshot(),
+            "hunt_economy": self.hunt_economy.snapshot(),
+            "restock": self._restock_snapshot(),
             "tasks": self.engine.statuses(),
             "mode": {
                 "mode": self.cfg.mode.mode,
@@ -411,6 +554,100 @@ class Instance:
             **{k: round(v) for k, v in rates.items()},
             "recording": self.recorder.path.name if self.recorder and self.recorder.path else None,
         }
+
+    def effective_config(self) -> InstanceConfig:
+        stock = self.cfg.stock
+        if not stock.protect_starting_gold:
+            return self.cfg
+        opening = self.economy.start_gold
+        floor = max(stock.gold_reserve, opening if opening is not None else self.state.gold or 0)
+        return self.cfg.model_copy(update={"stock": stock.model_copy(update={"gold_reserve": floor})})
+
+    def capture_affordable(self, ball_id: int) -> bool:
+        economy = self.economy.snapshot()
+        price = self._replacement_price("ball", ball_id)
+        profit = economy["operating_profit"]
+        if price is None or profit is None or economy["observation_gaps"]:
+            return False
+        healing_prices = []
+        auto = self.state.automation
+        if auto.get("autoPotion"):
+            for item_id in auto.get("potionIds") or []:
+                if self.state.items.get(int(item_id), 0) > 0:
+                    healing_price = self._replacement_price("item", int(item_id))
+                    if healing_price is None:
+                        return False
+                    healing_prices.append(healing_price)
+        return profit >= price + 2 * max(healing_prices, default=0)
+
+    def _replacement_price(self, kind: str, item_id: int) -> int | None:
+        stock = next(t for t in self.engine.tasks if t.key == "stock")
+        return next((e.price for e in stock.priced_shop(self.shop())
+                     if e.kind == kind and e.id == item_id), None)
+
+    def restock_demands(self):
+        context = self.hunt_economy.context(self.state, self.cfg, allow_center=True)
+        sample = self.hunt_economy.samples.get(context[0]) if context else None
+        key = (context, sample.level if sample else None, self.cfg.stock.model_dump_json())
+        now = time.monotonic()
+        cached = self._demand_cache
+        if cached is None or cached[0] != key or now - cached[1] >= 60:
+            demands = adaptive_demands(self.cfg.stock, self.hunt_economy.supply_rates(self.state, self.cfg))
+            self._demand_cache = (key, now, demands)
+        return self._demand_cache[2]
+
+    def _restock_snapshot(self) -> dict:
+        task = next(t for t in self.engine.tasks if t.key == "stock")
+        stock = self.effective_config().stock
+        if not task._spend_loaded:
+            task._load_spend(time.monotonic())
+        spent = task.spent_last_hour(time.monotonic())
+        budget = max(0, (self.state.gold or 0) - stock.gold_reserve)
+        if stock.max_spend_per_hour:
+            budget = min(budget, max(0, stock.max_spend_per_hour - spent))
+        entries = {e.key: e for e in task.priced_shop(self.shop())}
+        demands = self.restock_demands()
+        orders, notes = task.plan(self.shop(), stock, self.state.balls, self.state.items,
+                                 self.state.gold or 0, time.monotonic(), demands, mutate=False)
+        planned = {o.entry.key: o for o in orders}
+        rules = []
+        for rule in stock.rules:
+            if not rule.enabled:
+                continue
+            key = f"{rule.kind}:{rule.id}"
+            entry = entries.get(key)
+            have = (self.state.balls if rule.kind == "ball" else self.state.items).get(rule.id, 0)
+            demand = demands.get(key)
+            rate = demand.rate_h if demand else None
+            order = planned.get(key)
+            rules.append({"key": key, "name": entry.name if entry else key, "have": have,
+                          "below": demand.below if demand else rule.below,
+                          "target": demand.target if demand else max(rule.target, rule.below),
+                          "rate_h": round(rate, 1) if rate else None,
+                          "coverage_minutes": round(have * 60 / rate, 1) if rate else None,
+                          "source": demand.source if demand else "manual",
+                          "minimum_batch": demand.minimum_batch if demand else 1,
+                          "emergency": bool(demand and have <= demand.emergency_below),
+                          "next_qty": order.qty if order else 0, "next_cost": order.cost if order else 0})
+        return {"enabled": task.enabled(self.cfg), "status": task.status, "rules": rules,
+                "gold_reserve": stock.gold_reserve, "max_spend_per_hour": stock.max_spend_per_hour,
+                "spent_last_hour": spent, "budget": budget, "adaptive": stock.adaptive.model_dump(),
+                "plan_note": notes[0] if notes else "estoque suficiente" if not orders else "lote pronto para reposição"}
+
+    def _save_observation(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if self.economy.start_gold is None or (not force and now - self._economy_saved_at < 5):
+            return
+        self._economy_saved_at = now
+        report = {"updated_at": time.time(), "status": self.status.value,
+                  "actions_enabled": self.cfg.actions_enabled, "economy": self.economy.snapshot(),
+                  "hunt_economy": self.hunt_economy.snapshot(),
+                  "restock": self._restock_snapshot(), "tasks": self.engine.statuses()}
+        try:
+            write_text_atomic(paths.MEASURE_DIR / f"{self.id}.session.json",
+                              json.dumps(report, ensure_ascii=False, indent=2))
+        except OSError as exc:
+            log.warning("não salvou a observação econômica: %s", exc)
 
     def _mode_summary(self) -> dict:
         task = next((t for t in self.engine.tasks if isinstance(t, ModeTask)), None)
@@ -440,6 +677,10 @@ class Instance:
         return f"Item {item_id}"
 
     def _set_status(self, status: Status, detail: str = "") -> None:
+        if self.status == Status.ONLINE and status != Status.ONLINE:
+            self.economy.pause(count_gap=status != Status.STOPPED)
+            self.hunt_economy.pause()
+            self.hunt_economy.save(force=True)
         changed = (status, detail) != (self.status, self.status_detail)
         self.status, self.status_detail = status, detail
         if changed:
@@ -459,6 +700,19 @@ class Instance:
             self.recorder = None
 
     def _spawn(self, coro) -> None:
+        """Tarefa da sessão atual: cancelada no stop()."""
         task = asyncio.ensure_future(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def _detach(self, coro) -> None:
+        """Tarefa que precisa sobreviver ao cancelamento das tarefas da sessão (ex.: o próprio fechamento)."""
+        task = asyncio.ensure_future(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        task.add_done_callback(_log_task_error)
+
+
+def _log_task_error(task: asyncio.Task) -> None:
+    if not task.cancelled() and task.exception() is not None:
+        log.error("tarefa de fundo falhou", exc_info=task.exception())

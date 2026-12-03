@@ -6,12 +6,17 @@ para que arquivos antigos continuem abrindo.
 from __future__ import annotations
 
 import json
+import logging
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 from core import paths
+from core.fileio import write_text_atomic
+
+log = logging.getLogger(__name__)
 
 MAX_INSTANCES = 4
 INSTANCE_COLORS = ("#4f8cff", "#f5a524", "#17c964", "#c084fc")
@@ -26,12 +31,35 @@ class StockRule(BaseModel):
     target: int = Field(default=0, ge=0)
 
 
+class AdaptiveStockConfig(BaseModel):
+    enabled: bool = False
+    coverage_minutes: int = Field(60, ge=5, le=1440)
+    reorder_minutes: int = Field(15, ge=1, le=240)
+    minimum_batch_minutes: int = Field(15, ge=1, le=240)
+    emergency_minutes: int = Field(3, ge=1, le=60)
+    cooldown_minutes: int = Field(5, ge=0, le=240)
+    safety_pct: int = Field(25, ge=0, le=200)
+
+    @model_validator(mode="after")
+    def ordered_windows(self):
+        if self.reorder_minutes >= self.coverage_minutes:
+            raise ValueError("reorder window must be shorter than coverage")
+        if self.emergency_minutes > self.reorder_minutes:
+            raise ValueError("emergency window must not exceed reorder window")
+        if self.minimum_batch_minutes > self.coverage_minutes:
+            raise ValueError("minimum batch must fit the coverage window")
+        return self
+
+
 class StockConfig(BaseModel):
     enabled: bool = True
     # Nunca gastar abaixo deste ouro.
     gold_reserve: int = Field(default=0, ge=0)
+    # Uses the greater of this floor and the opening balance for this session.
+    protect_starting_gold: bool = False
     # Teto de gasto por hora (0 = sem teto).
     max_spend_per_hour: int = Field(default=0, ge=0)
+    adaptive: AdaptiveStockConfig = Field(default_factory=AdaptiveStockConfig)
     rules: list[StockRule] = Field(default_factory=list)
 
     def rule(self, kind: str, item_id: int) -> StockRule | None:
@@ -56,16 +84,25 @@ class BonusConfig(BaseModel):
 
 
 class CaptureConfig(BaseModel):
-    """Captura (fase 4): uma bola por corpo de selvagem (bot/capture.py)."""
+    """Captura (fase 4): uma bola por corpo de selvagem (bot/capture.py).
+
+    Vem desligada; os Termos do jogo permitem automação que respeite os limites do jogo.
+    """
     enabled: bool = False
     # missing = só espécies com menos de `until_count` capturas na Pokédex
     # all = todo corpo (o shiny é sorteado no arremesso: caçar shiny é arremessar em tudo)
-    targets: Literal["missing", "all"] = "missing"
+    # species = só as espécies de `species_ids`
+    targets: Literal["missing", "all", "species"] = "missing"
     until_count: int = Field(1, ge=1, le=999)
+    species_ids: list[int] = Field(default_factory=list)
+    # com targets="species": para numa espécie quando ela tiver `until_count` capturas
+    species_until_count: bool = False
     # Bolas permitidas; só usa as que já estão no inventário.
     ball_ids: list[int] = Field(default_factory=lambda: [1])
     # Com mais de uma permitida: strong = a de maior catchRate primeiro, cheap = a mais barata
     prefer: Literal["strong", "cheap"] = "strong"
+    # Confirmed loot must cover consumed supplies, the next ball and a healing buffer.
+    protect_profit: bool = False
 
 
 class ModeConfig(BaseModel):
@@ -107,8 +144,9 @@ class InstanceConfig(BaseModel):
     name: str
     enabled: bool = False
     color: str = "#4f8cff"
-    # Fase 0: grava o tráfego do WebSocket para estudar o protocolo.
-    record_traffic: bool = True
+    # Fase 0: grava o tráfego do WebSocket para estudar o protocolo (desligado por padrão:
+    # a gravação guarda as ações da conta; ligue só quando precisar estudar uma mensagem).
+    record_traffic: bool = False
     # Quantas mensagens de cada tipo guardar por sessão de gravação (o resto só é contado).
     record_max_per_type: int = 300
     # Limite de ações enviadas pelo bot (o servidor segura rajadas por conta).
@@ -128,6 +166,16 @@ class AppConfig(BaseModel):
     # "chrome" usa o Google Chrome instalado; "chromium" usa o navegador do Playwright.
     browser_channel: Literal["chrome", "msedge", "chromium"] = "chrome"
     instances: list[InstanceConfig] = Field(default_factory=lambda: default_instances())
+    # Preenchido por load() quando o arquivo estava quebrado (não vai para o disco).
+    _load_problem: str | None = PrivateAttr(default=None)
+
+    @property
+    def load_problem(self) -> str | None:
+        return self._load_problem
+
+    @load_problem.setter
+    def load_problem(self, value: str | None) -> None:
+        self._load_problem = value
 
     def instance(self, instance_id: str) -> InstanceConfig:
         for inst in self.instances:
@@ -145,19 +193,34 @@ class AppConfig(BaseModel):
     # ---- persistência ----
     @classmethod
     def load(cls, path: Path | None = None) -> "AppConfig":
+        """Lê o config; se o arquivo estiver quebrado, guarda uma cópia e abre com o padrão.
+
+        O motivo fica em `load_problem` para a interface avisar.
+        """
         path = path or paths.CONFIG_FILE
+        problem: str | None = None
+        cfg: AppConfig | None = None
         if path.exists():
-            cfg = cls.model_validate_json(path.read_text(encoding="utf-8"))
-        else:
-            cfg = cls()
+            try:
+                cfg = cls.model_validate_json(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:  # ValidationError é ValueError
+                backup = path.with_name(f"{path.stem}.quebrado-{datetime.now():%Y%m%d-%H%M%S}{path.suffix}")
+                try:
+                    path.replace(backup)
+                    where = f"o arquivo antigo foi guardado como {backup.name}"
+                except OSError:
+                    where = "não deu para guardar uma cópia do arquivo antigo"
+                problem = f"{path.name} estava ilegível ({type(exc).__name__}); abri com a configuração padrão e {where}."
+                log.warning(problem)
+        cfg = cfg or cls()
         cfg._fill_missing_instances()
+        cfg.load_problem = problem
         return cfg
 
     def save(self, path: Path | None = None) -> None:
         path = path or paths.CONFIG_FILE
-        path.parent.mkdir(parents=True, exist_ok=True)
         data = self.model_dump(mode="json")
-        path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False))
 
     def _fill_missing_instances(self) -> None:
         existing = {i.id for i in self.instances}

@@ -41,7 +41,10 @@ class BotEngine:
         self.clock = clock
         self.api = GameApi(self._send)
         self._current: Task | None = None
-        self._last_sender: tuple[Task, float] | None = None
+        self._recent: list[tuple[Task, str, float]] = []   # (tarefa, tipo enviado, quando)
+        self._sending = False
+        self._deferred: list[tuple[str, tuple]] = []
+        self._ctx: Ctx | None = None
 
     async def run(self) -> None:
         while True:
@@ -58,7 +61,8 @@ class BotEngine:
         return h.is_online() and h.cfg.actions_enabled and h.state.welcomed
 
     async def tick(self) -> None:
-        cfg = self.host.cfg
+        cfg = (self.host.effective_config() if hasattr(self.host, "effective_config")
+               else self.host.cfg)
         for task in self.tasks:
             if not task.enabled(cfg):
                 task.status = task.disabled_text(cfg)
@@ -68,42 +72,85 @@ class BotEngine:
         ctx = Ctx(
             state=self.host.state, cfg=cfg, api=self.api, shop=self.host.shop(),
             now=now, server_ms=self.host.state.server_now_ms(), log=self.host._log,
+            capture_affordable=getattr(self.host, "capture_affordable", None),
+            stock_demands=self.host.restock_demands() if hasattr(self.host, "restock_demands") else {},
             ranking=list(getattr(self.host, "ranking", None) or []),
             ranking_age_s=self.host.ranking_age_s() if hasattr(self.host, "ranking_age_s") else 0.0,
         )
         for task in self.tasks:
+            if not self.active():
+                break
+            now = ctx.now = self.clock()
             if not task.enabled(cfg) or now < task.retry_at:
                 continue
             self._current = task
+            self._ctx = ctx
             try:
                 await task.run(ctx)
             except Exception:
                 log.exception("tarefa %s falhou", task.key)
                 task.fail(now, "erro interno (detalhes em data/logs/bot.log)")
             finally:
-                self._current = None
+                # Native input may receive a response before the task stores its
+                # pending order/throw. Deliver those callbacks after that assignment.
+                deferred, self._deferred = self._deferred, []
+                try:
+                    for method, args in deferred:
+                        getattr(self, method)(*args)
+                finally:
+                    self._current = None
+                    self._ctx = None
 
     async def _send(self, msg: dict) -> bool:
-        ok = await self.host.send(msg)
-        if ok and self._current is not None:
-            self._last_sender = (self._current, self.clock())
-        return ok
+        self._sending = True
+        try:
+            ok = await self.host.send(msg)
+            if self._ctx is not None:
+                self._ctx.now = self.clock()
+            if ok and self._current is not None:
+                now = self.clock()
+                self._recent = [r for r in self._recent if now - r[2] <= self.ERROR_WINDOW_S]
+                self._recent.append((self._current, str(msg.get("t") or ""), now))
+            return ok
+        finally:
+            self._sending = False
 
     # ---- respostas do jogo (chamadas pela instância) ----
     def on_server_error(self, chave: str, texto: str) -> None:
-        if not self._last_sender:
+        """Culpa a tarefa certa: a que enviou uma ação do mesmo grupo da chave do erro
+        (shop.* → shop.buy, prey.* → prey.roletar...). Sem grupo que bata, só culpa alguém
+        se uma única tarefa enviou na janela; senão cada uma espera a própria confirmação."""
+        if self._sending:
+            self._deferred.append(("on_server_error", (chave, texto)))
             return
-        task, sent_at = self._last_sender
         now = self.clock()
-        if now - sent_at <= self.ERROR_WINDOW_S:
-            task.on_error(chave, texto, now)
-            self._last_sender = None
+        recent = [r for r in self._recent if now - r[2] <= self.ERROR_WINDOW_S]
+        if not recent:
+            return
+        group = (chave or "").split(".", 1)[0]
+        same_group = [r for r in recent if group and r[1].split(".", 1)[0] == group]
+        if same_group:
+            task = same_group[-1][0]
+        elif len({id(r[0]) for r in recent}) == 1:
+            task = recent[-1][0]
+        else:
+            return
+        task.on_error(chave, texto, now)
+        self._recent = [r for r in recent if r[0] is not task]
 
-    def on_battle_events(self, events: list[dict]) -> None:
+    def on_battle_events(self, events: list[dict], observed_at: float | None = None) -> None:
+        observed_at = self.clock() if observed_at is None else observed_at
+        if self._sending:
+            self._deferred.append(("on_battle_events", (events, observed_at)))
+            return
+        events = [dict(e, _oaks_observed_at=observed_at) for e in events if isinstance(e, dict)]
         for task in self.tasks:
             task.on_events(events, self.host._log)
 
     def on_message(self, msg: dict) -> None:
+        if self._sending:
+            self._deferred.append(("on_message", (msg,)))
+            return
         for task in self.tasks:
             task.on_message(msg, self.host._log)
 

@@ -17,7 +17,7 @@ from typing import Awaitable, Callable
 
 from playwright.async_api import BrowserContext, Page, Playwright, WebSocket
 
-from core.actions import ALLOWED_TYPES
+from core.actions import ALLOWED_TYPES, FIELD_RULES, check_allowed
 
 HOOK_FILE = Path(__file__).with_name("hook.js")
 
@@ -34,7 +34,9 @@ EventHandler = Callable[[str, dict], None]
 
 def build_hook_script() -> str:
     source = HOOK_FILE.read_text(encoding="utf-8")
-    return source.replace("__ALLOWED_TYPES__", json.dumps(sorted(ALLOWED_TYPES)))
+    return (source
+            .replace("__ALLOWED_TYPES__", json.dumps(sorted(ALLOWED_TYPES)))
+            .replace("__FIELD_RULES__", json.dumps(FIELD_RULES)))
 
 
 class BrowserSession:
@@ -48,6 +50,7 @@ class BrowserSession:
         headless: bool = False,
         host_hwnd: int | None = None,
         on_browser_window: Callable[[int | None], None] | None = None,
+        can_act: Callable[[], bool] = lambda: True,
     ) -> None:
         self.profile_dir = profile_dir
         self.url = url
@@ -61,6 +64,8 @@ class BrowserSession:
         self.page: Page | None = None
         self._native_hwnd: int | None = None
         self._game_host = _host(url)
+        self._can_act = can_act
+        self._send_lock = asyncio.Lock()
 
     async def start(self, pw: Playwright, on_closed: Callable[[], Awaitable[None] | None]) -> None:
         self.profile_dir.mkdir(parents=True, exist_ok=True)
@@ -91,6 +96,9 @@ class BrowserSession:
 
         self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
         self.page.on("websocket", self._on_websocket)
+        # A aba do jogo é a conta: fechada (mesmo com outras abas abertas) vale como janela fechada.
+        self.page.on("close", lambda _page: on_closed())
+        self.page.on("crash", lambda _page: self.on_event("page-crash", {}))
         await self.page.goto(self.url, wait_until="domcontentloaded")
         if self.host_hwnd:
             await self._embed_in_host()
@@ -129,12 +137,13 @@ class BrowserSession:
             ctx, self.context = self.context, None
             await ctx.close()
 
-    async def send(self, msg: dict) -> dict:
-        if self.page is None:
-            return {"ok": False, "erro": "navegador fechado"}
-        return await self.page.evaluate(
-            "m => window.__pokebot ? window.__pokebot.send(m) : {ok: false, erro: 'hook ausente'}", msg
-        )
+    async def send(self, msg: dict, *, valid: Callable[[], bool] = lambda: True) -> dict:
+        check_allowed(msg)
+        async with self._send_lock:
+            if self.page is None or not self._can_act() or not valid():
+                return {"ok": False, "erro": "navegador fechado ou ação cancelada"}
+            return await self.page.evaluate(
+                "m => window.__pokebot ? window.__pokebot.send(m) : {ok: false, erro: 'hook ausente'}", msg)
 
     async def hook_ready(self) -> bool:
         if self.page is None:

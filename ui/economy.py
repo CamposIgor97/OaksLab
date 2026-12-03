@@ -1,0 +1,39 @@
+"""Shared, plain-language economics readout for the Deck and account cards."""
+from ui.formatting import num
+
+
+def economy_text(snapshot: dict) -> str:
+    e = snapshot.get("economy") or {}
+    if e.get("start_gold") is None:
+        return "Economia: aguardando o saldo da conta"
+    profit = num(e.get("operating_profit")) if not e.get("unpriced_uses") else "indeterminado"
+    return (f"Capturas {num(e.get('captures'))}/{num(e.get('balls_used'))} arremessos · "
+            f"Loot {num(e.get('gross_gold'))} · Compras {num(e.get('purchase_gold'))} · "
+            f"Consumo est. {num(e.get('consumable_gold'))} · Lucro est. {profit} · "
+            f"Δ saldo {num(e.get('cash_change'))}")
+
+
+def economy_detail(snapshot: dict) -> str:
+    e = snapshot.get("economy") or {}
+    stock = snapshot.get("restock") or {}
+    lines = [
+        "Valores em ouro, desde a abertura desta conta.",
+        "Lucro estimado = loot − valor de reposição das bolas, poções e revives usados.",
+        "Compras aumentam o estoque: não são descontadas de novo do lucro estimado.",
+        "Δ saldo é a mudança real no ouro; inclui compras, vendas, prêmios e outros movimentos.",
+        f"Bolas: {num(e.get('balls_used'))} / {num(e.get('ball_gold'))} ouro · "
+        f"Poções: {num(e.get('potions_used'))} / {num(e.get('potion_gold'))} ouro · "
+        f"Revives: {num(e.get('revives_used'))} / {num(e.get('revive_gold'))} ouro",
+        f"Lucro est./h online: {num(e.get('profit_per_hour'))} · "
+        f"Ouro em bolas/captura: {num(e.get('ball_gold_per_capture'))}",
+        f"Usos sem preço/ID: {num(e.get('unpriced_uses'))} · "
+        f"Compras sem custo informado: {num(e.get('unknown_purchases'))} · "
+        f"Interrupções de observação: {num(e.get('observation_gaps'))}",
+        "Após desconexão, eventos ausentes não podem ser reconstruídos pelo saldo.",
+        f"Reserva: {num(stock.get('gold_reserve'))} · "
+        f"Gasto reservado/confirmado na última hora: {num(stock.get('spent_last_hour'))} · "
+        f"Disponível para reposição: {num(stock.get('budget'))}",
+    ]
+    for rule in stock.get("rules") or []:
+        lines.append(f"{rule['name']}: {rule['have']} em estoque; abaixo de {rule['below']} → {rule['target']}")
+    return "\n".join(lines)

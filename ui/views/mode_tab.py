@@ -16,7 +16,7 @@ MODES = (("off", "Desligado"), ("xp", "Farm XP"), ("gold", "Farm Ouro"), ("hunt"
 AREAS = (("kanto", "Kanto"), ("orre", "Orre (regiões novas)"), ("outland", "Outland"))
 METRIC_TITLES = {"xp": "XP do treinador", "xp_pokemon": "XP do pokemon", "gold": "ouro líquido"}
 COLUMNS = ("#", "Hunt", "Nv", "Tipos", "Melhor pokemon", "Abates/h", "XP/h", "Ouro/h", "Poções/h",
-           "Ouro líquido/h", "Fonte", "Situação")
+           "Ouro após poções/h", "Fonte", "Situação")
 
 OK_COLOR = QColor("#17c964")
 BAD_COLOR = QColor("#f31260")
@@ -75,6 +75,8 @@ class ModeTab(QWidget):
             "selvagem e o nível: um pokemon Nv 18 não vai para uma hunt Nv 19 (a não ser que você libere abaixo). "
             "Troca de hunt só fora de luta e nunca pelo \"desistir\" (que custa XP)."
         ))
+        lay.addWidget(_note("Este ranking estima combate e poções. Para o custo completo, incluindo bolas e revives, "
+                            "use Analisar hunt no Deck ou no cartão da conta."))
         top = QHBoxLayout()
         top.addWidget(self._goal_box(), 1)
         top.addWidget(self._rules_box(), 1)

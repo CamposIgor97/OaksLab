@@ -5,7 +5,7 @@ import logging
 import sys
 import threading
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from core import paths
 from core.config import AppConfig
@@ -47,6 +47,8 @@ def main() -> int:
     # Use all desktop space so every 2x2 tile has enough width for the game's
     # desktop layout (the normal reference is roughly 16:9 per account).
     window.showMaximized()
+    if cfg.load_problem:
+        QMessageBox.warning(window, "Configuração", cfg.load_problem)
     return app.exec()
 
 

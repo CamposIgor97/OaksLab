@@ -53,6 +53,10 @@ class GameApi:
     async def place_egg(self, slot: int, ovo: str) -> bool:
         return await self._send({"t": "chocadeira.colocar", "slot": int(slot), "ovo": ovo})
 
+    # ---- captura (o mesmo envio do botão "arremessar" num corpo caído) ----
+    async def throw_ball(self, ball_id: int, slot: int) -> bool:
+        return await self._send({"t": "ball.throw", "ballId": int(ball_id), "slot": int(slot)})
+
     # ---- hunt, equipe e Centro (usadas pelos modos da fase 3) ----
     async def select_hunt(self, slug: str) -> bool:
         return await self._send({"t": "hunt.select", "slug": slug})
@@ -66,6 +70,3 @@ class GameApi:
 
     async def heal(self) -> bool:
         return await self._send({"t": "centro.curar"})
-
-    async def throw_ball(self, ball_id: int, slot: int) -> bool:
-        return await self._send({"t": "ball.throw", "ballId": int(ball_id), "slot": int(slot)})

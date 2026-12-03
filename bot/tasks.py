@@ -10,14 +10,22 @@ para serem testadas sem o jogo.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import json
+import logging
+import time
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Callable
 
 from bot.api import GameApi
+from bot.restock import SupplyDemand, adaptive_demands
 from core.config import GameAutomationConfig, InstanceConfig, StockConfig
+from core.fileio import write_text_atomic
 from core.state import GameState
 from game import calendar
 from game.catalog import EGGS, MAX_PER_ORDER, ShopEntry
+
+log = logging.getLogger(__name__)
 
 CONFIRM_TIMEOUT_S = 20.0
 MAX_BACKOFF_S = 30 * 60.0
@@ -33,7 +41,9 @@ class Ctx:
     server_ms: float    # hora do servidor (ms)
     log: Callable[[str], None]
     ranking: list = field(default_factory=list)   # bot.planner.Choice, a melhor primeiro
+    capture_affordable: Callable[[int], bool] | None = None
     ranking_age_s: float = 0.0
+    stock_demands: dict[str, SupplyDemand] = field(default_factory=dict)
 
 
 def fmt(n: float | int | None) -> str:
@@ -96,7 +106,8 @@ class Order:
 
 def plan_purchases(shop: list[ShopEntry], stock: StockConfig, balls: dict[int, int], items: dict[int, int],
                    gold: int, spent_last_hour: int = 0, filling: set[str] | None = None,
-                   skip: set[str] | None = None) -> tuple[list[Order], list[str]]:
+                   skip: set[str] | None = None, demands: dict[str, SupplyDemand] | None = None,
+                   last_buy: dict[str, float] | None = None, now: float = 0.0) -> tuple[list[Order], list[str]]:
     """Compras que as regras pedem agora, cabendo no ouro (menos a reserva) e no teto por hora.
 
     Uma regra dispara quando a quantidade fica abaixo de `below` e compra até chegar em
@@ -104,8 +115,21 @@ def plan_purchases(shop: list[ShopEntry], stock: StockConfig, balls: dict[int, i
     as regras que já dispararam e ainda não chegaram no alvo.
     Devolve (pedidos, avisos).
     """
+    if not stock.enabled:
+        return [], ["reposição desligada"]
     filling = filling if filling is not None else set()
     skip = skip or set()
+    demands = adaptive_demands(stock, {}) if demands is None else demands
+    last_buy = last_buy or {}
+    if stock.adaptive.enabled:
+        def priority(entry):
+            d = demands.get(entry.key)
+            have = (balls if entry.kind == "ball" else items).get(entry.id, 0)
+            urgent = bool(d and have <= d.emergency_below)
+            runway = (have * 60 / d.rate_h if d and d.rate_h else
+                      have / max(1, d.below) * stock.adaptive.reorder_minutes if d else float('inf'))
+            return (0 if urgent else 1, 0 if urgent and entry.category in ("heal", "revive") else 1, runway)
+        shop = sorted(shop, key=priority)
     budget = max(0, int(gold or 0) - stock.gold_reserve)
     if stock.max_spend_per_hour:
         budget = min(budget, max(0, stock.max_spend_per_hour - spent_last_hour))
@@ -117,15 +141,30 @@ def plan_purchases(shop: list[ShopEntry], stock: StockConfig, balls: dict[int, i
             filling.discard(entry.key)
             continue
         have = (balls if entry.kind == "ball" else items).get(entry.id, 0)
-        target = max(rule.target, rule.below)
-        if have < rule.below:
+        demand = demands.get(entry.key)
+        below = demand.below if demand else rule.below
+        target = demand.target if demand else max(rule.target, rule.below)
+        if demand and have >= below:
+            # A partial but useful batch ends this trip. Reopen only when the
+            # trigger is crossed again, rather than topping up after every use.
+            filling.discard(entry.key)
+            continue
+        if have < below:
             filling.add(entry.key)
         if entry.key not in filling:
             continue
         if have >= target:
             filling.discard(entry.key)
             continue
+        urgent = bool(demand and have <= demand.emergency_below)
+        if demand and not urgent and now - last_buy.get(entry.key, -1e12) < stock.adaptive.cooldown_minutes * 60:
+            notes.append(f"aguardando intervalo de reposição de {entry.name}")
+            continue
         qty = min(target - have, MAX_PER_ORDER, budget // entry.price if entry.price > 0 else 0)
+        batch = min(target - have, MAX_PER_ORDER, demand.minimum_batch) if demand else 1
+        if demand and not urgent and qty < batch:
+            notes.append(f"aguardando lote de {fmt(batch)} {entry.name} ({fmt(batch * entry.price)} ouro)")
+            break  # save the surplus for the most urgent supply instead of starving it
         if qty <= 0:
             notes.append(f"sem ouro para {entry.name}")
             continue
@@ -135,18 +174,42 @@ def plan_purchases(shop: list[ShopEntry], stock: StockConfig, balls: dict[int, i
     return orders, notes
 
 
+@dataclass
+class PendingBuy:
+    entry: ShopEntry
+    before: int       # quantidade na mochila quando a compra saiu
+    qty: int
+    cost: int         # custo estimado (preço da loja × qtd)
+    sent_at: float
+    deadline: float
+
+
+def _int(v) -> int:
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 class StockTask(Task):
     key = "stock"
     label = "Estoque"
     MAX_FAILS_PER_ITEM = 3
 
-    def __init__(self) -> None:
+    def __init__(self, spend_path: Path | None = None, wall_clock: Callable[[], float] = time.time) -> None:
         super().__init__()
         self.filling: set[str] = set()
-        self.spend_log: list[tuple[float, int]] = []
-        self._pending: dict[str, tuple[int, float]] = {}   # key -> (quantidade antes, prazo)
+        self.spend_log: list[tuple[float, int]] = []    # (relógio do motor, ouro gasto)
+        self._pending: PendingBuy | None = None
         self._item_fails: dict[str, int] = {}
         self._skip_until: dict[str, float] = {}
+        self._last_buy: dict[str, float] = {}
+        self._unit_price: dict[str, int] = {}           # maior preço por unidade que o jogo já cobrou
+        # o gasto da última hora vai para o disco: reiniciar o app não zera o teto por hora
+        self._spend_path = spend_path
+        self._wall = wall_clock
+        self._spend_loaded = spend_path is None
+        self._last_now: float | None = None
 
     def enabled(self, cfg: InstanceConfig) -> bool:
         return cfg.stock.enabled and any(r.enabled for r in cfg.stock.rules)
@@ -158,29 +221,47 @@ class StockTask(Task):
         self.spend_log = [(t, c) for t, c in self.spend_log if now - t < 3600]
         return sum(c for _, c in self.spend_log)
 
+    def priced_shop(self, shop: list[ShopEntry]) -> list[ShopEntry]:
+        """A loja com o preço real quando o jogo já cobrou mais do que a tabela diz."""
+        return [replace(e, price=self._unit_price[e.key]) if self._unit_price.get(e.key, 0) > e.price else e
+                for e in shop]
+
+    def plan(self, shop, stock, balls, items, gold, now, demands=None, *, mutate=True):
+        if not self._spend_loaded:
+            self._load_spend(now)
+        return plan_purchases(self.priced_shop(shop), stock, balls, items, gold,
+            self.spent_last_hour(now), self.filling if mutate else set(self.filling),
+            {k for k, t in self._skip_until.items() if t > now}, demands, self._last_buy, now)
+
+    @staticmethod
+    def _rose_enough(p: PendingBuy, balls: dict[int, int], items: dict[int, int]) -> bool:
+        # Só a quantidade "mudou" não basta: usar poção ou jogar bola também muda.
+        # A compra entrou quando subiu pelo menos metade do pedido.
+        have = (balls if p.entry.kind == "ball" else items).get(p.entry.id, 0)
+        return have - p.before >= max(1, (p.qty + 1) // 2)
+
     async def run(self, ctx: Ctx) -> None:
+        self._last_now = ctx.now
+        if not self._spend_loaded:
+            self._load_spend(ctx.now)
         balls, items = ctx.state.balls, ctx.state.items
-        # confirmações pendentes: a quantidade mudou?
-        for key, (before, deadline) in list(self._pending.items()):
-            kind, item_id = key.split(":")
-            have = (balls if kind == "ball" else items).get(int(item_id), 0)
-            if have != before:
-                del self._pending[key]
-                self._item_fails.pop(key, None)
-                self.ok()
-            elif ctx.now >= deadline:
-                del self._pending[key]
+        p = self._pending
+        if p is not None:
+            if self._rose_enough(p, balls, items):
+                self._confirm(p, None, ctx.log)
+            elif ctx.now < p.deadline:
+                return
+            else:
+                self._pending = None
+                key = p.entry.key
                 fails = self._item_fails[key] = self._item_fails.get(key, 0) + 1
                 if fails >= self.MAX_FAILS_PER_ITEM:
                     self._skip_until[key] = ctx.now + MAX_BACKOFF_S
-                    ctx.log(f"estoque: a compra de {key} não confirmou {fails} vezes; pausando este item por 30 min")
-        if self._pending:
-            return
-        skip = {k for k, t in self._skip_until.items() if t > ctx.now}
-        orders, notes = plan_purchases(
-            ctx.shop, ctx.cfg.stock, balls, items, ctx.state.gold or 0,
-            self.spent_last_hour(ctx.now), self.filling, skip,
-        )
+                    ctx.log(f"estoque: a compra de {p.entry.name} não confirmou {fails} vezes; pausando este item por 30 min")
+                self.fail(ctx.now, f"a compra de {p.entry.name} não confirmou; tento de novo mais tarde")
+                return
+        orders, notes = self.plan(ctx.shop, ctx.cfg.stock, balls, items,
+                                  ctx.state.gold or 0, ctx.now, ctx.stock_demands or None)
         if not orders:
             hour_cap = ctx.cfg.stock.max_spend_per_hour
             if hour_cap and self.spent_last_hour(ctx.now) >= hour_cap:
@@ -193,14 +274,85 @@ class StockTask(Task):
         o = orders[0]
         have = (balls if o.entry.kind == "ball" else items).get(o.entry.id, 0)
         if await ctx.api.buy(o.entry.kind, o.entry.id, o.qty):
-            self._pending[o.entry.key] = (have, ctx.now + CONFIRM_TIMEOUT_S)
+            self._pending = PendingBuy(o.entry, have, o.qty, o.cost, ctx.now, ctx.now + CONFIRM_TIMEOUT_S)
+            self._last_buy[o.entry.key] = ctx.now
             self.spend_log.append((ctx.now, o.cost))
+            self._save_spend(ctx.now)
             self.status = f"comprando {fmt(o.qty)} {o.entry.name} ({fmt(o.cost)} ouro)"
             ctx.log(f"estoque: {o.entry.name} {fmt(have)} → comprando {fmt(o.qty)} por {fmt(o.cost)} ouro")
+        else:
+            self.fail(ctx.now, f"não consegui enviar a compra de {o.entry.name}; tento de novo mais tarde")
+
+    def on_events(self, events: list[dict], ctx_log: Callable[[str], None]) -> None:
+        for e in events:
+            p = self._pending
+            if p is None or not isinstance(e, dict) or e.get("k") != "compra":
+                continue
+            nome = str(e.get("nome") or "").strip().lower()
+            if nome == p.entry.name.lower() or _int(e.get("qtd")) == p.qty:
+                self._confirm(p, e, ctx_log)
+
+    def _confirm(self, p: PendingBuy, event: dict | None, log_fn: Callable[[str], None]) -> None:
+        self._pending = None
+        self._item_fails.pop(p.entry.key, None)
+        self.ok()
+        if event is None:
+            return
+        qtd, gasto = _int(event.get("qtd")), _int(event.get("gasto"))
+        if qtd <= 0 or gasto <= 0:
+            return
+        # o teto por hora passa a contar o que o jogo cobrou de verdade, não a estimativa
+        for i, (t, c) in enumerate(self.spend_log):
+            if t == p.sent_at and c == p.cost:
+                self.spend_log[i] = (t, gasto)
+                break
+        unit = -(-gasto // qtd)
+        if unit > p.entry.price:
+            self._unit_price[p.entry.key] = max(unit, self._unit_price.get(p.entry.key, 0))
+            log_fn(f"estoque: {p.entry.name} custou {fmt(unit)} por unidade (a tabela dizia {fmt(p.entry.price)}); "
+                   "usando o preço real daqui em diante")
+        if self._last_now is not None:
+            self._save_spend(self._last_now)
 
     def on_error(self, chave: str, texto: str, now: float) -> None:
-        self._pending.clear()
+        self._pending = None
         super().on_error(chave, texto, now)
+
+    # ---- gasto da última hora no disco ----
+    def _load_spend(self, now: float) -> None:
+        self._spend_loaded = True
+        try:
+            raw = json.loads(self._spend_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            log.warning("gasto da última hora ilegível %s: %s", self._spend_path, exc)
+            return
+        offset = self._wall() - now
+        for key, stamp in ((raw.get("last_buy") or {}) if isinstance(raw, dict) else {}).items():
+            try:
+                self._last_buy[key] = min(float(stamp) - offset, now)
+            except (ValueError, TypeError):
+                continue
+        for item in (raw.get("gastos") if isinstance(raw, dict) else None) or []:
+            try:
+                t, c = float(item[0]) - offset, int(item[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if now - t < 3600:
+                self.spend_log.append((min(t, now), c))
+
+    def _save_spend(self, now: float) -> None:
+        if self._spend_path is None:
+            return
+        self.spent_last_hour(now)  # tira o que já passou de 1 h
+        offset = self._wall() - now
+        data = {"gastos": [[round(t + offset, 3), c] for t, c in self.spend_log],
+                "last_buy": {k: round(t + offset, 3) for k, t in self._last_buy.items()}}
+        try:
+            write_text_atomic(self._spend_path, json.dumps(data))
+        except OSError as exc:
+            log.warning("não salvou o gasto da última hora: %s", exc)
 
 
 # =====================================================================================
@@ -270,6 +422,8 @@ class AutomationTask(Task):
             self.pending_until = ctx.now + CONFIRM_TIMEOUT_S
             self.status = "ajustando " + ", ".join(sorted(patch))
             ctx.log(f"automações: ajustando {patch}")
+        else:
+            self.fail(ctx.now, "não consegui enviar o ajuste; tento de novo mais tarde")
 
 
 # =====================================================================================
@@ -302,6 +456,8 @@ class PasseTask(Task):
             self.pending_until = ctx.now + CONFIRM_TIMEOUT_S
             self.status = f"resgatando o dia {st['degrau']}"
             ctx.log(f"Passe: resgatando o dia {st['degrau']}")
+        else:
+            self.fail(ctx.now, "não consegui enviar o resgate; tento de novo mais tarde")
 
     def on_message(self, msg: dict, ctx_log) -> None:
         if msg.get("t") == "passe" and isinstance(msg.get("resgate"), dict):
@@ -402,6 +558,8 @@ class PreyTask(Task):
                 self._sent_stage = stage
                 self.status = "roletada grátis"
                 ctx.log("Prey: roletada grátis do dia")
+            else:
+                self.fail(ctx.now, "não consegui enviar a roletada; tento de novo mais tarde")
             return
         pk = choose_prey_species(card.get("lista") or [], ctx.state)
         if pk is None:
@@ -412,6 +570,8 @@ class PreyTask(Task):
             self._sent_stage = stage
             self.status = f"escolhendo {ctx.state.species_name(pk)}"
             ctx.log(f"Prey: escolhendo {ctx.state.species_name(pk)} ({PREY_LABELS.get(card.get('bonus'), '')})")
+        else:
+            self.fail(ctx.now, "não consegui enviar a escolha; tento de novo mais tarde")
 
 
 # =====================================================================================
@@ -476,6 +636,8 @@ class IncubatorTask(Task):
             self.pending_until = ctx.now + CONFIRM_TIMEOUT_S
             self.status = f"colocando {nome}"
             ctx.log(f"Chocadeira: colocando {nome} na chocadeira {slot + 1}")
+        else:
+            self.fail(ctx.now, "não consegui enviar o ovo; tento de novo mais tarde")
 
     def on_events(self, events: list[dict], ctx_log) -> None:
         for e in events:
@@ -486,9 +648,10 @@ class IncubatorTask(Task):
                 ctx_log(f"Chocadeira: chocou {'✨ ' if p.get('shiny') else ''}{p.get('nome') or 'um ovo'}")
 
 
-def default_tasks() -> list[Task]:
+def default_tasks(spend_path: Path | None = None) -> list[Task]:
     # Ordem de prioridade dentro de um tique.
     # importa aqui: capture e modes usam Task e Ctx deste módulo
     from bot.capture import CaptureTask
     from bot.modes import ModeTask
-    return [CaptureTask(), AutomationTask(), ModeTask(), PasseTask(), PreyTask(), IncubatorTask(), StockTask()]
+    return [CaptureTask(), AutomationTask(), ModeTask(), PasseTask(), PreyTask(), IncubatorTask(),
+            StockTask(spend_path)]

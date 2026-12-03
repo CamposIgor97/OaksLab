@@ -7,6 +7,8 @@ from PySide6.QtWidgets import (
 )
 
 from ui.formatting import duration, num, short
+from ui.economy import economy_text, economy_detail
+from ui.hunt_profit import HuntSummary
 
 STATUS_COLORS = {
     "parada": "#6b7280",
@@ -17,7 +19,11 @@ STATUS_COLORS = {
     "aberta em outro lugar": "#f31260",
     "erro": "#f31260",
 }
-RUNNING = {"abrindo", "aguardando login", "online", "reconectando"}
+
+
+def is_running(snapshot: dict | None) -> bool:
+    """A conta tem navegador aberto? (vale também em "erro" e "aberta em outro lugar")."""
+    return bool((snapshot or {}).get("browser_open"))
 
 
 class _Stat(QFrame):
@@ -55,6 +61,7 @@ class InstanceCard(QFrame):
         self.setObjectName("card")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._status = "parada"
+        self._browser_open = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -100,7 +107,7 @@ class InstanceCard(QFrame):
         self.s_gold = _Stat("Ouro")
         self.s_xp = _Stat("XP treinador/h")
         self.s_xpp = _Stat("XP pokemon/h")
-        self.s_goldh = _Stat("Ouro/h")
+        self.s_goldh = _Stat("Ouro bruto/h")
         self.s_kills = _Stat("Abates/h")
         self.s_caps = _Stat("Capturas · shiny")
         self.s_time = _Stat("Tempo caçando")
@@ -108,6 +115,11 @@ class InstanceCard(QFrame):
                                self.s_goldh, self.s_kills, self.s_caps, self.s_time)):
             grid.addWidget(w, i // 4, i % 4)
         root.addLayout(grid)
+        self.economy = QLabel("Economia: aguardando o saldo da conta")
+        self.economy.setWordWrap(True)
+        root.addWidget(self.economy)
+        self.hunt_summary = HuntSummary(self)
+        root.addWidget(self.hunt_summary)
 
         # tarefas do bot (estoque, automações, bônus)
         self.tasks = QLabel("")
@@ -173,6 +185,12 @@ class InstanceCard(QFrame):
         self._refresh_buttons()
 
     def set_snapshot(self, s: dict) -> None:
+        self.hunt_summary.set_snapshot(s)
+        self.economy.setText(economy_text(s))
+        self.economy.setToolTip(economy_detail(s))
+        if "browser_open" in s and is_running(s) != self._browser_open:
+            self._browser_open = is_running(s)
+            self._refresh_buttons()
         if s.get("nick"):
             self.subtitle.setText(s["nick"])
         self.s_level.set(num(s.get("level")))
@@ -227,7 +245,7 @@ class InstanceCard(QFrame):
         return place
 
     def _refresh_buttons(self) -> None:
-        running = self._status in RUNNING
+        running = self._browser_open
         enabled = self._config_enabled
         self.btn_start.setVisible(enabled and not running)
         self.btn_stop.setVisible(enabled and running)
