@@ -87,6 +87,7 @@ class Corpse:
     thrown_at: float | None = None
     attempts: int = 0
     retry_at: float = 0.0
+    uncertain: bool = False
 
 
 class CaptureTask(Task):
@@ -100,6 +101,7 @@ class CaptureTask(Task):
         self._caught_hold: dict[int, float | None] = {}   # espécie → até quando esperar a Pokédex
         self._last_slot: int | None = None
         self.throws = 0
+        self.uncertain_throws = 0
         self.caught = 0
         self.skipped = 0
         self.targets_seen = 0
@@ -119,6 +121,11 @@ class CaptureTask(Task):
 
     # ---- eventos de batalha ----
     def on_events(self, events: list[dict], ctx_log: Callable[[str], None]) -> None:
+        # Events keep arriving while actions are paused/halted. Expire old
+        # corpses here too, so an unavailable input cannot grow the queue forever.
+        observed = [e["_oaks_observed_at"] for e in events or [] if e.get("_oaks_observed_at") is not None]
+        if observed:
+            self._expire_corpses(max(observed))
         for e in events or []:
             k = e.get("k")
             if k in ("hunt", "centro"):
@@ -135,7 +142,7 @@ class CaptureTask(Task):
                 if slot is not None:
                     self.targets_seen += 1
                     seen = e.get("_oaks_observed_at")
-                    self.corpses[slot] = Corpse(slot, self.slot_species.get(slot), str(e.get("nome") or ""),
+                    self.corpses[slot] = Corpse(slot, self.slot_species.pop(slot, None), str(e.get("nome") or ""),
                                                expires=seen + CORPSE_S if seen is not None else None)
             elif k == "bola":
                 # o jogo respondeu a um arremesso: zera a contagem e a espera acumulada
@@ -153,6 +160,26 @@ class CaptureTask(Task):
                 self.caught += 1
                 if sp is not None:
                     self._caught_hold[sp] = None
+
+    def retire_uncertain(self, corpse: Corpse) -> None:
+        """A possible browser submission is never retried on the same corpse."""
+        if corpse.uncertain:
+            return
+        corpse.uncertain = True
+        corpse.attempts += 1
+        corpse.thrown_at = None
+        self.throws += 1
+        self.uncertain_throws += 1
+        self.unanswered += 1
+        if self.corpses.get(corpse.slot) is corpse:
+            self.corpses.pop(corpse.slot)
+
+    def _expire_corpses(self, now: float) -> None:
+        for c in list(self.corpses.values()):
+            if c.expires is not None and c.expires <= now:
+                if c.attempts == 0:
+                    self.expired_unattempted += 1
+                self.corpses.pop(c.slot, None)
 
     def on_error(self, chave: str, texto: str, now: float) -> None:
         # o jogo recusou o arremesso (corpo sumiu, sem bola…): larga esse corpo e espera pouco
@@ -216,10 +243,7 @@ class CaptureTask(Task):
                 c.expires = now + CORPSE_S
             if c.species_id is None:
                 c.species_id = species_by_name(ctx.state, c.name)
-            if c.expires <= now:
-                if c.attempts == 0:
-                    self.expired_unattempted += 1
-                self.corpses.pop(c.slot, None)
+        self._expire_corpses(now)
 
         from bot.modes import busy_elsewhere  # modes importa tasks; aqui evita o ciclo
         busy = busy_elsewhere(ctx.state)
@@ -292,6 +316,9 @@ class CaptureTask(Task):
             self.throws += 1
             self.status = f"bola {ball_id} em {c.name or ctx.state.species_name(c.species_id)} · {self._summary()}"
         else:
+            if c.uncertain:
+                self.status = "bola sem confirmação; alvo descartado sem repetir · " + self._summary()
+                return
             if ctx.cfg.access.mode == "browser":
                 c.retry_at = ctx.now + 2.0
                 self.selection_replans += 1

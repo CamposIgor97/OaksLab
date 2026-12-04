@@ -18,6 +18,11 @@ from core.timing import ActionKind, CAPTURE_MIN_INTERVAL_S
 from game.catalog import BALL_SPRITES, DEFAULT_ITEMS, ITEM_DB
 
 
+# A corpse lasts 30 s. Wait longer than its entire lifetime after the observed
+# request before abandoning a missing receipt; this is never a retry deadline.
+CAPTURE_RETIRE_AFTER_S = 35.0
+
+
 def token(value) -> str:
     value = str(value)
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", value):
@@ -34,6 +39,7 @@ class PokeIdleUI:
         self.events: list[dict] = []
         self.capture_requests = 0
         self.capture_receipt: dict | None = None
+        self.capture_sent_at: float | None = None
         self.reply = False
         self.generations: dict[int, int] = {}
         self.world_generation = 0
@@ -49,6 +55,11 @@ class PokeIdleUI:
             return
         if not isinstance(msg, dict):
             return
+        if direction == "in" and msg.get("t") == "welcome":
+            # Reconnection starts a fresh world view even at the same hunt.
+            # A reused slot after welcome cannot keep an old click plan valid.
+            self.world_generation += 1
+            self.generations.clear()
         if (direction == "in" and msg.get("t") in ("welcome", "estado")
                 and isinstance(msg.get("estado"), dict) and msg["estado"]):
             self.state_revision += 1
@@ -75,6 +86,8 @@ class PokeIdleUI:
         if direction == "out" and all(type(msg.get(k)) is type(v) and msg.get(k) == v
                                       for k, v in self.expected.items()):
             self.sent = True
+            if capture and self.capture_sent_at is None:
+                self.capture_sent_at = time.monotonic()
         if direction == "in" and self.sent:
             if msg.get("t") == "erro":
                 self.error = True
@@ -179,6 +192,7 @@ class PokeIdleUI:
         check_allowed(msg)
         self.expected, self.sent, self.error, self.events, self.reply = dict(msg), False, False, [], False
         self.capture_requests, self.capture_receipt = 0, None
+        self.capture_sent_at = None
         s = self.state()
         t = msg["t"]
         steps = []
@@ -214,12 +228,23 @@ class PokeIdleUI:
                 return (epoch != (self.world_generation, self.generations.get(msg["slot"], 0))
                         or await self.absent(corpse))
             async def reconcile():
-                # Reconcile only the original confirmed throw. Fresh state or an
-                # inventory change alone cannot authorize a second attempt.
+                # A receipt confirms the original throw. Without one, retire the
+                # attempt only after its full lifetime AND a fresh, understood
+                # world with the original target gone. Never infer a catch or
+                # refund, and never resend to that corpse.
                 if (self.state_revision <= revision_before_click
                         or time.monotonic() - self.state_seen_at > 5):
                     return Outcome.UNKNOWN
-                return Outcome.SUCCESS if await predicate() else Outcome.UNKNOWN
+                if await predicate():
+                    return Outcome.SUCCESS
+                if (self.sent and self.capture_requests == 1 and self.capture_receipt is None
+                        and self.capture_sent_at is not None
+                        and time.monotonic() - self.capture_sent_at >= CAPTURE_RETIRE_AFTER_S
+                        and await self.known_location()
+                        and (epoch != (self.world_generation, self.generations.get(msg["slot"], 0))
+                             or await self.page.locator(corpse).count() == 0)):
+                    return Outcome.ABANDONED
+                return Outcome.UNKNOWN
         elif t == "team.active":
             target = f'#time .poke-linha[data-id="{token(msg["pokemonId"])}"]'
             # Click the name to avoid nested buttons which remove/move a pokemon.

@@ -269,7 +269,9 @@ class Instance:
         action = session.interactions.halted_action
         result = await session.recover()
         if self.session is session and result is not None:
-            self._log(f"acesso: {action} reconciliado ({result.value}); ações liberadas sem repetir a entrada")
+            detail = ("alvo expirado; resultado permanece desconhecido" if result.value == "abandoned"
+                      else f"reconciliado ({result.value})")
+            self._log(f"acesso: {action} {detail}; ações liberadas sem repetir a entrada")
             self._request_snapshot(force=True)
 
     async def set_zoom(self, percent: int) -> None:
@@ -353,6 +355,8 @@ class Instance:
                 # engine delivers the buffered error after pending state is stored.
                 if result.get("submitted") and result.get("erro") == "failure":
                     return True
+                if (cfg.access.mode == "browser" and corpse is not None and result.get("submitted")):
+                    capture.retire_uncertain(corpse)
                 return False
             return True
 
@@ -734,6 +738,7 @@ class Instance:
                 "hidden_tab_policy": self.cfg.access.hidden_tab,
                 "step": getattr(controller, "current_step", None),
                 "last_failure": getattr(controller, "last_failure", None),
+                "last_recovery": getattr(controller, "last_recovery", None),
                 "halted": getattr(controller, "halted", None),
                 "halted_action": getattr(controller, "halted_action", None),
                 "capture_evidence": capture_evidence,
@@ -771,6 +776,7 @@ class Instance:
                 "targets_seen": capture.targets_seen, "expired_unattempted": capture.expired_unattempted,
                 "awaiting_result": sum(c.thrown_at is not None for c in capture.corpses.values()),
                 "throws": capture.throws, "caught": capture.caught, "unanswered": capture.unanswered,
+                "uncertain_throws": capture.uncertain_throws,
                 "visible_candidates": capture.visible_candidates,
                 "eligible_candidates": capture.eligible_candidates,
                 "estimated_input_seconds": round(capture.input_seconds, 2),

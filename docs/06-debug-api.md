@@ -116,6 +116,18 @@ seletores ou comandos de shell. Não faz upload e não abre acesso de outra máq
 
 ## Recuperação sem desktop
 
+Um arremesso enviado sem recibo fica bloqueado enquanto o resultado é incerto.
+Depois de pelo menos 35 segundos desde a requisição observada, a captura pode
+abandonar esse alvo se o corpo original saiu do DOM (ou foi substituído por outra
+geração) e há estado recente com localização conferida no HUD. Isso registra
+`abandoned`, **não** sucesso ou captura: o alvo original nunca recebe uma segunda
+tentativa. Falta de estado, localização desconhecida, corpo ainda presente e
+requisições duplicadas mantêm o bloqueio. Pausa manual e aba oculta continuam
+valendo. Recibos tardios correlacionados ainda podem confirmar a ação normalmente.
+`access.last_recovery` informa a última recuperação; `capture.uncertain_throws`
+conta tentativas sem confirmação no prazo. Três sem resposta seguidas acionam a pausa
+progressiva da captura, sem bloquear reposição e demais tarefas.
+
 `pause` desliga novas ações e espera a ação em andamento terminar antes de concluir
 o recibo. `resume` retoma a configuração salva; não limpa um bloqueio de envio
 ambíguo. `reopen` fecha e reabre a conta com filas novas, usando o perfil já salvo.

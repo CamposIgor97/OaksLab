@@ -24,6 +24,7 @@ class Outcome(StrEnum):
     FAILURE = "failure"
     UNKNOWN = "unknown"
     REPLAN = "replan"
+    ABANDONED = "abandoned"  # terminal target, but its submitted result remains unknown
 
 
 class ActionStopped(Exception):
@@ -270,6 +271,7 @@ class InteractionController:
         self.pending_started_at: float | None = None
         self.current_step: str | None = None
         self.last_failure: dict | None = None
+        self.last_recovery: dict | None = None
         self.halted: str | None = None
         self._halted_plan: ActionPlan | None = None
         self._last_key: str | None = None
@@ -330,14 +332,14 @@ class InteractionController:
                 await self.input.check(active)
                 result = await plan.reconcile()
                 await self.input.check(active)
-                if result in (Outcome.SUCCESS, Outcome.FAILURE, Outcome.REPLAN):
+                if result in (Outcome.SUCCESS, Outcome.FAILURE, Outcome.REPLAN, Outcome.ABANDONED):
                     return result
         except (TimeoutError, ActionStopped, BrowserError):
             pass
         return Outcome.UNKNOWN
 
     async def recover(self, active: Guard = lambda: True) -> Outcome | None:
-        """Reconcile a confirmed late result without sending another input."""
+        """Observe a late result or retire an expired target, without any input."""
         async with self._lock:
             if not self.halted or not self.can_reconcile:
                 return None
@@ -347,6 +349,7 @@ class InteractionController:
                 return None
             self.halted = None
             self._halted_plan = None
+            self.last_recovery = {"at": time.time(), "action": plan.name, "outcome": outcome.value}
             self.emit({"event": "outcome", "action": plan.name, "outcome": outcome.value})
             return outcome
 
