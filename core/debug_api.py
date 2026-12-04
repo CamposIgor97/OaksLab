@@ -35,7 +35,7 @@ STALE_SECONDS = 30
 INSTANCE_ID = re.compile(r"[a-zA-Z0-9_-]{1,64}\Z")
 SECTIONS = frozenset(("schema_version", "updated_at", "status", "actions_enabled", "mode",
     "economy", "hunt_economy", "restock", "access", "tasks", "automation", "capture_policy",
-    "diagnostics", "browser", "capture", "game", "inventory"))
+    "diagnostics", "browser", "capture", "game", "inventory", "planner"))
 
 
 def read_json(path: Path) -> dict:

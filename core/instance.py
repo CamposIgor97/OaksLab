@@ -546,6 +546,7 @@ class Instance:
             tuple((p.get("id"), p.get("level"), p.get("maxHp"), p.get("slot")) for p in s.team),
             s.level, (s.eu.get("diaSazonal") or {}).get("chave"), mode.model_dump_json(),
             potions_available(s),
+            self.meter.reward_multipliers((s.active_pokemon or {}).get("id")),
         )
         now = time.monotonic()
         if not force and sig == self._ranking_sig and now - self._ranking_at < self.RANKING_EVERY_S:
@@ -747,6 +748,10 @@ class Instance:
                   "schema_version": 2,
                   "actions_enabled": self.cfg.actions_enabled, "economy": self.economy.snapshot(),
                   "mode": {"mode": self.cfg.mode.mode, "spend_for_xp": self.cfg.mode.spend_for_xp},
+                  "planner": {"metric": self.ranking_metric, "settings": self.cfg.mode.model_dump(),
+                              "age_seconds": round(self.ranking_age_s(), 1) if self._ranking_at >= 0 else None,
+                              "reward_calibration": self.meter.reward_snapshot(),
+                              "ranking": [c.as_row() for c in self.ranking[:self.RANKING_ROWS]]},
                   "hunt_economy": self.hunt_economy.snapshot(),
                   "restock": self._restock_snapshot(), "access": self._access_snapshot(),
                   "tasks": self.engine.statuses(),

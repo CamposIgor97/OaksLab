@@ -13,7 +13,7 @@ class Diagnostics:
         self.actions = deque(maxlen=40)
         self.pid = os.getpid()
         digest = hashlib.sha256()
-        for package in ('core', 'bot', 'browser'):
+        for package in ('core', 'bot', 'browser', 'app'):
             for path in sorted((root / package).glob('*.py')):
                 digest.update(path.relative_to(root).as_posix().encode())
                 digest.update(path.read_bytes())

@@ -90,6 +90,18 @@ de navegador, também inclui:
   `targets_seen` conta alvos observados e `expired_unattempted` conta os que
   expiraram na fila sem uma tentativa confirmada pela camada de acesso.
 - `game`: hunt, Centro e nível/HP do Pokémon ativo, sem nome de usuário.
+- `planner`: objetivo, filtros salvos, idade do ranking e até 80 alternativas.
+  Cada alternativa separa XP de treinador/Pokémon, score, ritmo simulado/medido,
+  nível da amostra, confiança e risco. `basis=simulated` continua sendo projeção,
+  não comprovação de rendimento. `reward_calibration` mostra o XP recebido por
+  abate recente e os multiplicadores usados para comparar todas as hunts.
+
+Uma medição com diferença de 5 níveis ou mais do Pokémon atual não substitui a
+simulação, mesmo quando aquela hunt ainda não foi revisitada. Com abate recente
+do mesmo Pokémon (até 120 s), XP medido e projetado usam os mesmos bônus atuais;
+o ritmo medido é preservado. O catálogo/fórmula de XP por nível continua sendo
+uma hipótese do simulador, e a próxima hunt precisa de uma amostra real para
+confirmar a projeção.
 
 A sonda observa apenas seletores fixos, sem clicar, ler senhas ou copiar texto
 da página. Tem limite de 2 segundos e roda separadamente da ação em andamento.
