@@ -45,9 +45,31 @@ def test_blocked_transient_target_has_one_short_readiness_attempt(monkeypatch):
             cfg.ready_timeout_ms = 4000
             ctl = InteractionController(page, cfg)
             result = await ctl.execute(ActionPlan('capture', '1', [InputStep('.caido', transient=True)], success))
-            assert len(calls) == 1 and calls[0]['trial'] and calls[0]['timeout'] <= 500
+            assert len(calls) == 1 and calls[0]['trial'] and calls[0]['timeout'] <= 1000
             assert not result.ok and not result.submitted and not ctl.halted
             assert await page.evaluate('clicks') == 0
+    asyncio.run(scenario())
+
+
+def test_brief_animation_yields_safely_then_throws_once(tmp_path):
+    async def scenario():
+        async with browser_page() as page:
+            session, _, sent = await capture_setup(page, tmp_path, reply=True)
+            session.interactions.config.ready_timeout_ms = 2000
+            await page.locator('.caido').evaluate("""el => {
+                el.animate([{transform:'translateX(0)'}, {transform:'translateX(100px)'}],
+                           {duration:650, iterations:1});
+            }""")
+            result = await session.send(BALL)
+            if not result['ok']:
+                # Frame delivery varies on loaded desktops. A readiness timeout
+                # must yield without a spend, then allow a fresh decision.
+                assert not result['submitted'] and not session.interactions.halted
+                await page.locator('.caido').evaluate('async el => await Promise.all(el.getAnimations().map(a => a.finished))')
+                result = await session.send(BALL)
+            assert result['ok'] and sent == [BALL]
+            assert await page.evaluate('captureClicks') == 1
+            assert not session.interactions.halted
     asyncio.run(scenario())
 
 

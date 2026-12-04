@@ -214,12 +214,16 @@ considerado se reaparecer antes de expirar. A margem necessária antes da expira
 parte de 3,5 s e se ajusta pelo tempo dos arremessos concluídos, sem aprender com
 esperas que falharam. Tentativas não concluídas cedem por 2 s para os outros alvos.
 
-Alvos transitórios são procurados sem espera de locator; as checagens de prontidão
-duram no máximo 500 ms e não são repetidas no mesmo plano. O clique real mantém
+Alvos transitórios são procurados sem espera de locator; a checagem inicial de
+prontidão dura no máximo 1 s e não é repetida no mesmo plano. Depois da reação,
+o clique nativo faz a última checagem de actionability, evitando dois trials
+redundantes enquanto o jogo recria o cartão. O clique real mantém
 seu timeout normal, a identidade do nó, o intervalo mínimo e a confirmação do
 servidor. Um envio observado durante a reação cancela o clique do bot, inclusive
 quando a animação ainda mantém o cartão visível. Envios realmente ambíguos seguem
 bloqueados, sem repetição automática.
+`access.last_failure.input_phase` identifica localização, prontidão, reação,
+movimento, validade ou entrada nativa sem expor texto da página.
 
 `capture.visible_candidates`, `capture.eligible_candidates`,
 `capture.estimated_input_seconds` e `capture.selection_replans` mostram a seleção

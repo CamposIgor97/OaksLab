@@ -131,6 +131,7 @@ class BrowserInput:
         self.position: tuple[float, float] | None = None
         self.dispatched = False
         self.failure_phase: str | None = None
+        self.input_phase: str | None = None
 
     async def check(self, valid: Guard) -> None:
         if not valid() or self.page.is_closed():
@@ -154,6 +155,7 @@ class BrowserInput:
 
     async def perform(self, step: InputStep, valid: Guard, context: TimingContext, before_input=None) -> bool:
         self.failure_phase = None
+        self.input_phase = "precheck"
         await self.check(valid)
         if step.skip and await step.skip():
             return False
@@ -163,7 +165,8 @@ class BrowserInput:
         target = self.page.locator(step.selector)
         # An ElementHandle deliberately pins this exact node: a replacement with the
         # same slot/selector during reaction must not receive the old decision.
-        ready_timeout = min(500, self.config.ready_timeout_ms) if step.transient else self.config.ready_timeout_ms
+        ready_timeout = min(1000, self.config.ready_timeout_ms) if step.transient else self.config.ready_timeout_ms
+        self.input_phase = "locate"
         if step.transient:
             handles = await target.element_handles()
             if len(handles) != 1:
@@ -176,16 +179,23 @@ class BrowserInput:
         if handle is None:
             raise ActionStopped("target missing")
         try:
+            self.input_phase = "readiness"
             await handle.click(trial=True, timeout=ready_timeout)
             await self.check(valid)
             ready_at = self.clock()
             delay = self.timing.delay_ms(step.kind, context)
             self.emit({"event": "ready", "action_type": step.kind.value, "delay_ms": delay})
+            self.input_phase = "reaction"
             await self.sleep(delay / 1000)
             await self.check(valid)
             if not await handle.evaluate("el => el.isConnected"):
                 raise TargetReplaced("target replaced during reaction")
-            await handle.click(trial=True, timeout=ready_timeout)
+            # A transient card gets one readiness wait, then the real native
+            # click rechecks actionability. Repeated trial clicks cost frames
+            # while the game is rebuilding these short-lived nodes.
+            if not step.transient:
+                await handle.click(trial=True, timeout=ready_timeout)
+            self.input_phase = "pointer"
             box = await handle.bounding_box()
             if not box:
                 raise TargetReplaced("target no longer visible")
@@ -194,7 +204,9 @@ class BrowserInput:
             sample = self.timing.pointer(distance)
             point = {"x": box["width"] * sample.x, "y": box["height"] * sample.y}
             await self.move(box["x"] + point["x"], box["y"] + point["y"], sample.movement_ms, valid)
-            await handle.click(trial=True, position=point, timeout=ready_timeout)
+            if not step.transient:
+                await handle.click(trial=True, position=point, timeout=ready_timeout)
+            self.input_phase = "validity"
             await self.check(valid)
             if step.ensure and not await step.ensure():
                 raise ActionStopped("control value changed during reaction")
@@ -203,6 +215,7 @@ class BrowserInput:
             # From this point a timeout/cancellation may have occurred after input.
             # The controller will stop instead of blindly duplicating it.
             previously_dispatched = self.dispatched
+            self.input_phase = "native_input"
             self.dispatched = self.dispatched or step.commits
             self.emit({"event": "dispatch", "action_type": step.kind.value,
                        "reaction_ms": (self.clock() - ready_at) * 1000})
@@ -291,6 +304,7 @@ class InteractionController:
         self.last_failure = {"at": time.time(), "action": plan.name, "stage": stage,
                              "selector": self.current_step, "reason": type(exc).__name__,
                              "submitted": self.input.dispatched,
+                             "input_phase": self.input.input_phase,
                              "click_phase": self.input.failure_phase}
         self.emit({"event": "stopped", **self.last_failure})
 
