@@ -116,6 +116,13 @@ seletores ou comandos de shell. Não faz upload e não abre acesso de outra máq
 
 ## Recuperação sem desktop
 
+O preparo da compra no NPC acompanha os controles refeitos por atualizações de
+loot. A quantidade e o orçamento são conferidos novamente antes do clique de
+compra. Se nenhum pedido puder ser enviado, a reposição tenta novamente em
+5–30 segundos; uma compra enviada sem confirmação continua bloqueada, sem
+repetição automática. `browser.market` expõe somente controles fixos da loja,
+quantidade desejada e estoque, sem textos livres ou campos de login.
+
 Um arremesso enviado sem recibo fica bloqueado enquanto o resultado é incerto.
 Depois de pelo menos 35 segundos desde a requisição observada, a captura pode
 abandonar esse alvo se o corpo original saiu do DOM (ou foi substituído por outra

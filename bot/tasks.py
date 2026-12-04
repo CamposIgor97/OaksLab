@@ -291,7 +291,17 @@ class StockTask(Task):
             self.status = f"comprando {fmt(o.qty)} {o.entry.name} ({fmt(o.cost)} ouro)"
             ctx.log(f"estoque: {o.entry.name} {fmt(have)} → comprando {fmt(o.qty)} por {fmt(o.cost)} ouro")
         else:
-            self.fail(ctx.now, f"não consegui enviar a compra de {o.entry.name}; tento de novo mais tarde")
+            if ctx.cfg.access.mode != "browser":
+                self.fail(ctx.now, f"não consegui enviar a compra de {o.entry.name}; tento de novo mais tarde")
+                return
+            # Rebuilding NPC controls is a preparation failure, not a declined
+            # or missing purchase receipt. Keep it bounded but do not turn a few
+            # redraws into 30 minutes without supplies. Ambiguous submissions
+            # remain blocked by the shared interaction controller.
+            self.failures += 1
+            wait = min(30.0, 5.0 * 2 ** min(self.failures - 1, 3))
+            self.retry_at = ctx.now + wait
+            self.status = f"compra de {o.entry.name} não enviada; nova tentativa em {round(wait)} s"
 
     def on_events(self, events: list[dict], ctx_log: Callable[[str], None]) -> None:
         for e in events:

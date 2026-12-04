@@ -145,6 +145,21 @@ class PokeIdleUI:
                 login_visible: shown('input[type="password"]'),
                 visible_corpse_count: corpses.length,
                 visible_corpse_slots: corpses.slice(0, 32),
+                market: {
+                    open: shown('#mk-modos'),
+                    category_count: document.querySelectorAll('#mk-corpo .mk-lado .mk-cat').length,
+                    cards: [...document.querySelectorAll('#mk-corpo .mk-card')]
+                        .filter(el => visible(el) && /^[bi][0-9]+$/.test(el.dataset.chave || ''))
+                        .slice(0, 24).map(el => {
+                            const qty = el.querySelector('.mk-qtd input');
+                            const buy = el.querySelector('.mk-pal-comprar');
+                            const amount = el.querySelector('.mk-tem')?.dataset.tem;
+                            return {key: el.dataset.chave,
+                                quantity: qty && /^\\d+$/.test(qty.value) ? Number(qty.value) : null,
+                                owned: amount && /^\\d+$/.test(amount) ? Number(amount) : null,
+                                can_buy: visible(buy) && !buy.disabled};
+                        })
+                },
                 control: selector ? {selector, count: targets.length,
                     visible: targets.some(visible),
                     receives_pointer: targets.some(receivesPointer),
@@ -333,9 +348,12 @@ class PokeIdleUI:
             async def quantity_matches():
                 return await self.page.locator(card + " .mk-qtd input").input_value() == str(msg["qty"])
             steps = [*self.menu("market"), InputStep('#mk-modos [data-aba="compra"]', ActionKind.MENU, commits=False),
-                     InputStep(f'#mk-corpo .mk-lado .mk-cat:nth-of-type({index})', ActionKind.MENU, commits=False),
+                     InputStep(f'#mk-corpo .mk-lado .mk-cat:nth-of-type({index})', ActionKind.MENU,
+                               skip=lambda: self.visible(card + " .mk-pal-comprar"), commits=False),
                      InputStep(card + " .mk-qtd input", ActionKind.MENU, "text", str(msg["qty"]), commits=False),
                      InputStep(card + " .mk-pal-comprar", ensure=quantity_matches, refreshable=True)]
+            for step in steps:
+                step.refreshable = True
             async def predicate():
                 value = await self.page.locator(card + " .mk-tem").get_attribute("data-tem")
                 return value is not None and int(value) > before and self.event("compra")

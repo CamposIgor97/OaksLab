@@ -168,7 +168,14 @@ class BrowserInput:
         # same slot/selector during reaction must not receive the old decision.
         ready_timeout = min(1000, self.config.ready_timeout_ms) if step.transient else self.config.ready_timeout_ms
         self.input_phase = "locate"
-        if step.transient:
+        handle = None
+        if step.refreshable:
+            # Stable semantic controls (NPC category/item/quantity) may be
+            # redrawn by every loot update. Readiness can follow their locator;
+            # pin a fresh node only after the reaction, then validate the value.
+            self.input_phase = "readiness"
+            await target.click(trial=True, timeout=ready_timeout)
+        elif step.transient:
             handles = await target.element_handles()
             if len(handles) != 1:
                 for candidate in handles:
@@ -177,11 +184,12 @@ class BrowserInput:
             handle = handles[0]
         else:
             handle = await target.element_handle(timeout=ready_timeout)
-        if handle is None:
+        if handle is None and not step.refreshable:
             raise ActionStopped("target missing")
         try:
             self.input_phase = "readiness"
-            await handle.click(trial=True, timeout=ready_timeout)
+            if not step.refreshable:
+                await handle.click(trial=True, timeout=ready_timeout)
             await self.check(valid)
             ready_at = self.clock()
             delay = self.timing.delay_ms(step.kind, context)
@@ -189,12 +197,16 @@ class BrowserInput:
             self.input_phase = "reaction"
             await self.sleep(delay / 1000)
             await self.check(valid)
+            if step.refreshable:
+                handle = await target.element_handle(timeout=ready_timeout)
+                if handle is None:
+                    raise TargetReplaced("refreshed control missing")
             if not await handle.evaluate("el => el.isConnected"):
                 raise TargetReplaced("target replaced during reaction")
             # A transient card gets one readiness wait, then the real native
             # click rechecks actionability. Repeated trial clicks cost frames
             # while the game is rebuilding these short-lived nodes.
-            if not step.transient:
+            if not step.transient and not step.refreshable:
                 await handle.click(trial=True, timeout=ready_timeout)
             self.input_phase = "pointer"
             box = await handle.bounding_box()
@@ -205,7 +217,14 @@ class BrowserInput:
             sample = self.timing.pointer(distance)
             point = {"x": box["width"] * sample.x, "y": box["height"] * sample.y}
             await self.move(box["x"] + point["x"], box["y"] + point["y"], sample.movement_ms, valid)
-            if not step.transient:
+            if step.refreshable and not await handle.evaluate("el => el.isConnected"):
+                await handle.dispose()
+                handle = await target.element_handle(timeout=ready_timeout)
+                box = await handle.bounding_box() if handle else None
+                if not box:
+                    raise TargetReplaced("refreshed control no longer visible")
+                point = {"x": box["width"] * sample.x, "y": box["height"] * sample.y}
+            if not step.transient and not step.refreshable:
                 await handle.click(trial=True, position=point, timeout=ready_timeout)
             self.input_phase = "validity"
             await self.check(valid)
@@ -256,7 +275,8 @@ class BrowserInput:
                 else:
                     await handle.press("Backspace", timeout=self.config.ready_timeout_ms)
         finally:
-            await handle.dispose()
+            if handle is not None:
+                await handle.dispose()
         return True
 
 

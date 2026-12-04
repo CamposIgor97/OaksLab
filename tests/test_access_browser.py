@@ -341,7 +341,7 @@ def test_shop_reacquires_refreshed_quantity_before_purchase(tmp_path, refresh_st
             result = await session.send(packet)
             await asyncio.gather(*refresh_tasks)
             assert result['ok'], result
-            assert len(refreshed) == (5 if refresh_stage == 'quantity' else 4)
+            assert len(refreshed) == 4  # refreshed stable controls keep the original reaction
             assert await page.evaluate('packets') == [packet]
             assert session.interactions.halted is None
     asyncio.run(scenario())
