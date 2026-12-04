@@ -86,6 +86,7 @@ class Corpse:
     expires: float | None = None     # preenchido no primeiro tique depois da morte
     thrown_at: float | None = None
     attempts: int = 0
+    retry_at: float = 0.0
 
 
 class CaptureTask(Task):
@@ -105,6 +106,10 @@ class CaptureTask(Task):
         self.expired_unattempted = 0
         self.unanswered = 0        # arremessos seguidos sem `bola`; zera com qualquer resposta do jogo
         self._silence_pause = False  # pausado por falta de resposta (para avisar quando o jogo voltar)
+        self.input_seconds = 3.0  # learns only from completed browser throws
+        self.selection_replans = 0
+        self.visible_candidates: int | None = None
+        self.eligible_candidates = 0
 
     def enabled(self, cfg: InstanceConfig) -> bool:
         return cfg.capture.enabled
@@ -183,6 +188,8 @@ class CaptureTask(Task):
         return dex_count(ctx.state, species_id) < need
 
     async def run(self, ctx: Ctx) -> None:
+        self.visible_candidates = None
+        self.eligible_candidates = 0
         now = ctx.now
         for sp, until in list(self._caught_hold.items()):
             if until is None:
@@ -251,14 +258,43 @@ class CaptureTask(Task):
         if ctx.cfg.capture.protect_profit and (ctx.capture_affordable is None or not ctx.capture_affordable(ball_id)):
             self.status = "aguardando loot para cobrir a bola e a reserva de poções"
             return
+        if ctx.cfg.access.mode == "browser":
+            # Internal death events can outlive (or precede) the visible cards.
+            # Observe immediately before selecting; never use the 5 s debug cache.
+            if ctx.capture_visible_slots is not None:
+                visible = await ctx.capture_visible_slots()
+                now = ctx.now = ctx.clock() if ctx.clock else ctx.now
+                self.visible_candidates = None if visible is None else len(visible)
+                if visible is None:
+                    self.eligible_candidates = 0
+                    self.status = "aguardando observação dos alvos visíveis · " + self._summary()
+                    return
+                visible = set(visible)
+                ready = [c for c in ready if c.slot in visible]
+            # Do not spend the last seconds of one old card while fresher cards
+            # expire behind it. A failed, unsubmitted attempt yields to peers.
+            window = self.input_seconds + 0.5
+            ready = [c for c in ready if c.retry_at <= now
+                     and c.expires is not None and c.expires > now + window]
+            self.eligible_candidates = len(ready)
+            if not ready:
+                self.status = "aguardando alvo visível com tempo para captura · " + self._summary()
+                return
         c = ready[0]
         self._last_slot = c.slot
+        started = ctx.now
         if await ctx.api.throw_ball(ball_id, c.slot):
+            elapsed = ctx.now - started
+            if ctx.cfg.access.mode == "browser" and 0.05 <= elapsed <= CORPSE_S:
+                self.input_seconds = min(10.0, max(1.3, self.input_seconds * 0.8 + elapsed * 0.2))
             c.thrown_at = ctx.now
             c.attempts += 1
             self.throws += 1
             self.status = f"bola {ball_id} em {c.name or ctx.state.species_name(c.species_id)} · {self._summary()}"
         else:
+            if ctx.cfg.access.mode == "browser":
+                c.retry_at = ctx.now + 2.0
+                self.selection_replans += 1
             self.status = "arremesso não concluído; aguardando nova tentativa · " + self._summary()
 
     def _summary(self) -> str:

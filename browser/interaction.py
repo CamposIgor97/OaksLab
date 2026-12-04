@@ -86,6 +86,8 @@ class InputStep:
     requires_plan: bool = True
     # Observed server-bound submissions veto any claim that input did not occur.
     submission_observed: Guard = lambda: False
+    # Short-lived targets must be replanned instead of waited/retried in place.
+    transient: bool = False
 
     def __post_init__(self):
         if self.commits and not self.requires_plan:
@@ -161,11 +163,20 @@ class BrowserInput:
         target = self.page.locator(step.selector)
         # An ElementHandle deliberately pins this exact node: a replacement with the
         # same slot/selector during reaction must not receive the old decision.
-        handle = await target.element_handle(timeout=self.config.ready_timeout_ms)
+        ready_timeout = min(500, self.config.ready_timeout_ms) if step.transient else self.config.ready_timeout_ms
+        if step.transient:
+            handles = await target.element_handles()
+            if len(handles) != 1:
+                for candidate in handles:
+                    await candidate.dispose()
+                raise TargetReplaced("transient target missing or ambiguous")
+            handle = handles[0]
+        else:
+            handle = await target.element_handle(timeout=ready_timeout)
         if handle is None:
             raise ActionStopped("target missing")
         try:
-            await handle.click(trial=True, timeout=self.config.ready_timeout_ms)
+            await handle.click(trial=True, timeout=ready_timeout)
             await self.check(valid)
             ready_at = self.clock()
             delay = self.timing.delay_ms(step.kind, context)
@@ -174,7 +185,7 @@ class BrowserInput:
             await self.check(valid)
             if not await handle.evaluate("el => el.isConnected"):
                 raise TargetReplaced("target replaced during reaction")
-            await handle.click(trial=True, timeout=self.config.ready_timeout_ms)
+            await handle.click(trial=True, timeout=ready_timeout)
             box = await handle.bounding_box()
             if not box:
                 raise TargetReplaced("target no longer visible")
@@ -183,7 +194,7 @@ class BrowserInput:
             sample = self.timing.pointer(distance)
             point = {"x": box["width"] * sample.x, "y": box["height"] * sample.y}
             await self.move(box["x"] + point["x"], box["y"] + point["y"], sample.movement_ms, valid)
-            await handle.click(trial=True, position=point, timeout=self.config.ready_timeout_ms)
+            await handle.click(trial=True, position=point, timeout=ready_timeout)
             await self.check(valid)
             if step.ensure and not await step.ensure():
                 raise ActionStopped("control value changed during reaction")
@@ -356,7 +367,7 @@ class InteractionController:
                             retryable = isinstance(exc, BrowserTimeout) or (
                                 (not step.commits or step.refreshable) and (isinstance(exc, TargetReplaced)
                                     or "not attached to the DOM" in str(exc)))
-                            if not retryable or self.input.dispatched or attempt + 1 >= self.config.max_ready_attempts:
+                            if step.transient or not retryable or self.input.dispatched or attempt + 1 >= self.config.max_ready_attempts:
                                 raise
                             await self.sleep(self.timing.delay_ms(ActionKind.RECOVERY,
                                 TimingContext(failures=attempt)) / 1000)

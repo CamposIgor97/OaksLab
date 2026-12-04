@@ -470,6 +470,19 @@ class Instance:
             except Exception:
                 log.exception("[%s] erro no pulso da instância", self.id)
 
+    async def capture_visible_slots(self) -> list[int] | None:
+        """Fresh selection evidence; an unavailable probe never authorizes input."""
+        session = self.session
+        ui = getattr(session, "ui", None)
+        if ui is None:
+            return None
+        try:
+            async with asyncio.timeout(1):
+                slots = await ui.capture_visible_slots()
+            return slots if self.session is session else None
+        except Exception:
+            return None
+
     async def _observe_browser(self) -> None:
         """Bounded, observe-only support probe, independent of the action lock."""
         while self.session is not None:
@@ -752,7 +765,11 @@ class Instance:
             report["capture"] = {"tracked_corpses": len(capture.corpses),
                 "targets_seen": capture.targets_seen, "expired_unattempted": capture.expired_unattempted,
                 "awaiting_result": sum(c.thrown_at is not None for c in capture.corpses.values()),
-                "throws": capture.throws, "caught": capture.caught, "unanswered": capture.unanswered}
+                "throws": capture.throws, "caught": capture.caught, "unanswered": capture.unanswered,
+                "visible_candidates": capture.visible_candidates,
+                "eligible_candidates": capture.eligible_candidates,
+                "estimated_input_seconds": round(capture.input_seconds, 2),
+                "selection_replans": capture.selection_replans}
         try:
             write_text_atomic(paths.MEASURE_DIR / f"{self.id}.session.json",
                               json.dumps(report, ensure_ascii=False, indent=2))

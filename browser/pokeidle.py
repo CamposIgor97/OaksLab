@@ -99,6 +99,14 @@ class PokeIdleUI:
     async def absent(self, selector: str) -> bool:
         return not await self.visible(selector)
 
+    async def capture_visible_slots(self) -> list[int]:
+        """Observe cards only; menus are dismissed by the normal action plan."""
+        return await self.page.locator('#caidos-lista .caido').evaluate_all("""nodes => nodes
+            .filter(el => el.isConnected && el.getClientRects().length > 0 && !el.disabled
+                && getComputedStyle(el).visibility !== 'hidden'
+                && getComputedStyle(el).display !== 'none')
+            .map(el => Number(el.dataset.slot)).filter(Number.isInteger)""")
+
     async def debug_snapshot(self, selector: str | None = None) -> dict:
         """Observe fixed UI signals only; no page text, form values or JS control."""
         return await self.page.evaluate("""selector => {
@@ -187,7 +195,8 @@ class PokeIdleUI:
             corpse = f'#caidos-lista .caido[data-slot="{int(msg["slot"])}"]'
             epoch = (self.world_generation, self.generations.get(msg["slot"], 0))
             original_valid = valid
-            valid = lambda: original_valid() and epoch == (self.world_generation, self.generations.get(msg["slot"], 0))
+            valid = lambda: (original_valid() and not self.sent and self.capture_requests == 0
+                             and epoch == (self.world_generation, self.generations.get(msg["slot"], 0)))
             revision_before_click = self.state_revision
             async def before_throw():
                 nonlocal revision_before_click
@@ -195,7 +204,7 @@ class PokeIdleUI:
                 return await self.visible(ball + ".on")
             steps = [self.close_modal(), InputStep(ball, ActionKind.MENU,
                          skip=lambda: self.visible(ball + ".on"), commits=False),
-                     InputStep(corpse, ensure=before_throw,
+                     InputStep(corpse, ensure=before_throw, transient=True,
                                submission_observed=lambda: self.sent or self.capture_requests > 0)]
             async def predicate():
                 if not self.sent or self.capture_requests != 1 or self.capture_receipt is None:

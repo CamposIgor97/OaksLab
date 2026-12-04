@@ -95,6 +95,8 @@ class BotEngine:
             stock_demands=self.host.restock_demands() if hasattr(self.host, "restock_demands") else {},
             ranking=list(getattr(self.host, "ranking", None) or []),
             ranking_age_s=self.host.ranking_age_s() if hasattr(self.host, "ranking_age_s") else 0.0,
+            capture_visible_slots=getattr(self.host, "capture_visible_slots", None),
+            clock=self.clock,
         )
         for task in self.tasks:
             if not self.active():

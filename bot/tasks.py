@@ -15,7 +15,7 @@ import logging
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable
+from typing import Awaitable, Callable
 
 from bot.api import GameApi
 from bot.restock import SupplyDemand, adaptive_demands
@@ -44,6 +44,8 @@ class Ctx:
     capture_affordable: Callable[[int], bool] | None = None
     ranking_age_s: float = 0.0
     stock_demands: dict[str, SupplyDemand] = field(default_factory=dict)
+    capture_visible_slots: Callable[[], Awaitable[list[int] | None]] | None = None
+    clock: Callable[[], float] | None = None
 
 
 def fmt(n: float | int | None) -> str:

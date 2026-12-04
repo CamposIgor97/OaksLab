@@ -207,7 +207,23 @@ mostra a quantidade de requisições do slot e se houve requisição/recibo
 correspondente. Esses dados permitem diagnosticar o bloqueio pela API local.
 
 A API inclui `capture.targets_seen` e `capture.expired_unattempted`, além da fila
-e dos resultados pendentes. O segundo contador registra corpos acompanhados que
+e dos resultados pendentes. No modo de navegador, a seleção cruza cada decisão
+com uma observação nova dos cartões visíveis, sem usar o cache de diagnóstico.
+Um corpo ausente não ocupa a espera de um alvo mais novo; ele pode voltar a ser
+considerado se reaparecer antes de expirar. A margem necessária antes da expiração
+parte de 3,5 s e se ajusta pelo tempo dos arremessos concluídos, sem aprender com
+esperas que falharam. Tentativas não concluídas cedem por 2 s para os outros alvos.
+
+Alvos transitórios são procurados sem espera de locator; as checagens de prontidão
+duram no máximo 500 ms e não são repetidas no mesmo plano. O clique real mantém
+seu timeout normal, a identidade do nó, o intervalo mínimo e a confirmação do
+servidor. Um envio observado durante a reação cancela o clique do bot, inclusive
+quando a animação ainda mantém o cartão visível. Envios realmente ambíguos seguem
+bloqueados, sem repetição automática.
+
+`capture.visible_candidates`, `capture.eligible_candidates`,
+`capture.estimated_input_seconds` e `capture.selection_replans` mostram a seleção
+pela API. O contador `expired_unattempted` registra corpos acompanhados que
 expiraram sem uma tentativa confirmada pela camada de acesso; não conta corpos
 descartados pelo filtro de espécies. Compare bolas consumidas e abates da mesma
 amostra de hunt para avaliar cobertura. Cobertura de arremessos é diferente da
