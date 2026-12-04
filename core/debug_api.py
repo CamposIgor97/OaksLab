@@ -1,4 +1,4 @@
-"""Local, authenticated, read-only support API. No browser or Qt dependency.
+"""Local, authenticated support API with bounded lifecycle controls.
 
 python -m core.debug_api serve
 python -m core.debug_api health|instances|snapshot|actions|doctor [conta1]
@@ -19,11 +19,13 @@ import secrets
 import sys
 import threading
 import time
+import uuid
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from core import paths
+from core.control import ControlError, ControlStore
 from core.fileio import write_text_atomic
 from core.recorder import redact
 
@@ -173,22 +175,45 @@ def openapi() -> dict:
               "/v1/instances/{instance_id}": "Latest support snapshot",
               "/v1/instances/{instance_id}/actions": "Last 40 action attempts",
               "/v1/instances/{instance_id}/diagnosis": "Observed blockers and missing evidence",
+              "/v1/runtime": "App identity, readiness and heartbeat",
+              "/v1/commands/{command_id}": "Control command receipt and outcome",
               "/v1/openapi.json": "This API description"}
-    return {"openapi": "3.0.3", "info": {"title": "OaksLab Debug API", "version": "1.0.0"},
+    schema = {"openapi": "3.0.3", "info": {"title": "OaksLab Debug API", "version": "1.1.0"},
         "security": [{"localBearer": []}],
         "components": {"securitySchemes": {"localBearer": {"type": "http", "scheme": "bearer"}}},
         "paths": {path: {"get": {"summary": title,
             **({"parameters": [{"name": "instance_id", "in": "path", "required": True,
                                 "schema": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"}}]}
-               if "{instance_id}" in path else {}),
+               if "{instance_id}" in path else
+               {"parameters": [{"name": "command_id", "in": "path", "required": True,
+                                 "schema": {"type": "string", "pattern": "^[a-f0-9]{32}$"}}]}
+               if "{command_id}" in path else {}),
             "responses": {"200": {"description": "JSON support data"},
                           "401": {"description": "Bearer token required"}}}} for path, title in routes.items()}}
+    for path, actions in (("/v1/instances/{instance_id}/control", ["pause", "resume", "start", "stop", "restart"]),
+                          ("/v1/app/control", ["restart"])):
+        operation = {"summary": "Queue an authenticated local lifecycle command",
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                "type": "object", "additionalProperties": False,
+                "required": ["request_id", "app_session", "action"], "properties": {
+                    "request_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+                    "app_session": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+                    "action": {"type": "string", "enum": actions}}}}}},
+            "responses": {"202": {"description": "Queued or previously accepted; poll the receipt"},
+                          "400": {"description": "Invalid command"}, "401": {"description": "Bearer required"},
+                          "409": {"description": "Runtime changed, offline or request ID conflict"},
+                          "429": {"description": "Control queue full"}}}
+        if "{instance_id}" in path:
+            operation["parameters"] = schema["paths"]["/v1/instances/{instance_id}"]["get"]["parameters"]
+        schema["paths"][path] = {"post": operation}
+    return schema
 
 
 class DebugAPI:
     """Serves atomic support records; never calls the game or accesses Qt objects."""
     def __init__(self, data_dir: Path = paths.DATA_DIR, port: int = 0):
         self.reports = Reports(data_dir)
+        self.controls = ControlStore(data_dir)
         self.discovery_file = data_dir / "debug-api.json"
         self.token = secrets.token_urlsafe(32)
         self.started_at = time.time()
@@ -241,11 +266,36 @@ class DebugAPI:
                     log.exception("debug API request failed")
                     self.reply(503, {"error": "diagnostics_unavailable"})
 
+            def do_POST(self):
+                if not self.authorized():
+                    return
+                match = re.fullmatch(r"/v1/instances/([a-zA-Z0-9_-]{1,64})/control", self.path)
+                if not match and self.path != "/v1/app/control":
+                    self.reply(405, {"error": "unsupported_write_route"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if (not 0 < length <= 2048 or self.headers.get("Transfer-Encoding")
+                            or self.headers.get_content_type() != "application/json"):
+                        raise ControlError("invalid_body", 400)
+                    payload = json.loads(self.rfile.read(length))
+                    receipt = api.controls.submit(payload, match[1] if match else None)
+                    self.reply(202, receipt)
+                except ControlError as exc:
+                    self.reply(exc.status, {"error": exc.code})
+                except (ValueError, UnicodeError):
+                    self.reply(400, {"error": "invalid_json"})
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                except Exception:
+                    log.exception("local control request failed")
+                    self.reply(503, {"error": "control_unavailable"})
+
             def reject_write(self):
                 if self.authorized():
-                    self.reply(405, {"error": "read_only_api"})
+                    self.reply(405, {"error": "unsupported_method"})
 
-            do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_HEAD = reject_write
+            do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_HEAD = reject_write
 
         self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
         self.port = self.server.server_port
@@ -282,7 +332,8 @@ class DebugAPI:
     def route(self, path):
         if path == "/v1/health":
             rows = self.reports.summaries()
-            return {"api_version": 1, "status": "ok", "read_only": True, "pid": os.getpid(),
+            return {"api_version": 1, "status": "ok", "read_only": False, "pid": os.getpid(),
+                    "capabilities": ["diagnostics", "lifecycle_control"],
                     "service_id": self.service_id, "project_id": self.project_id,
                     "uptime_seconds": round(time.time() - self.started_at, 1),
                     "source": "local_support_records", "stale_after_seconds": STALE_SECONDS,
@@ -290,6 +341,11 @@ class DebugAPI:
                                   "stale_or_missing": sum(r["stale"] for r in rows)}}
         if path == "/v1/openapi.json":
             return openapi()
+        if path == "/v1/runtime":
+            return self.controls.runtime()
+        command = re.fullmatch(r"/v1/commands/([a-f0-9]{32})", path)
+        if command:
+            return self.controls.get(command[1])
         if path == "/v1/instances":
             return {"instances": self.reports.summaries()}
         match = re.fullmatch(r"/v1/instances/([a-zA-Z0-9_-]{1,64})(?:/(actions|diagnosis))?", path)
@@ -304,7 +360,7 @@ class DebugAPI:
         return report
 
 
-def request(data_dir: Path, route: str, timeout: float = 3) -> dict:
+def request(data_dir: Path, route: str, timeout: float = 3, *, payload: dict | None = None) -> dict:
     descriptor = read_json(data_dir / "debug-api.json")
     if not isinstance(descriptor.get("base_url"), str) or not isinstance(descriptor.get("token"), str):
         raise ValueError("invalid local API discovery file")
@@ -314,7 +370,8 @@ def request(data_dir: Path, route: str, timeout: float = 3) -> dict:
             or not route.startswith("/v1/") or "?" in route or "#" in route):
         raise ValueError("invalid local API endpoint")
     req = Request(descriptor["base_url"] + route,
-                  headers={"Authorization": "Bearer " + descriptor["token"]})
+                  data=None if payload is None else json.dumps(payload).encode("utf-8"),
+                  headers={"Authorization": "Bearer " + descriptor["token"], "Content-Type": "application/json"})
     class NoRedirect(HTTPRedirectHandler):
         def redirect_request(self, *_args, **_kwargs):
             return None
@@ -330,7 +387,8 @@ def ensure_started(data_dir: Path = paths.DATA_DIR) -> DebugAPI | None:
         health = request(data_dir, "/v1/health")
         expected = hashlib.sha256(str(data_dir.resolve()).encode()).hexdigest()[:16]
         if (health.get("service_id") == descriptor.get("service_id")
-                and health.get("project_id") == expected and health.get("api_version") == 1):
+                and health.get("project_id") == expected and health.get("api_version") == 1
+                and "lifecycle_control" in health.get("capabilities", [])):
             return None
     except (OSError, ValueError, KeyError, URLError):
         pass
@@ -339,7 +397,8 @@ def ensure_started(data_dir: Path = paths.DATA_DIR) -> DebugAPI | None:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("serve", "health", "instances", "snapshot", "actions", "doctor", "schema"))
+    parser.add_argument("command", choices=("serve", "health", "instances", "snapshot", "actions", "doctor", "schema",
+                                           "runtime", "command", "pause", "resume", "start", "stop", "reopen", "restart"))
     parser.add_argument("instance_id", nargs="?", default="conta1")
     parser.add_argument("--data-dir", type=Path, default=paths.DATA_DIR)
     args = parser.parse_args(argv)
@@ -349,7 +408,7 @@ def main(argv=None):
             if api is None:
                 print("OaksLab Debug API is already running.")
                 return 0
-            print(f"OaksLab Debug API: {api.base_url} (read-only, local bearer authentication)", flush=True)
+            print(f"OaksLab Debug API: {api.base_url} (local bearer authentication)", flush=True)
             try:
                 while api.thread.is_alive():
                     api.thread.join(1)
@@ -360,7 +419,16 @@ def main(argv=None):
             return 0
         if not INSTANCE_ID.fullmatch(args.instance_id):
             raise ValueError("invalid account id")
+        if args.command in ("pause", "resume", "start", "stop", "reopen", "restart"):
+            runtime = request(args.data_dir, "/v1/runtime")
+            route = "/v1/app/control" if args.command == "restart" else f"/v1/instances/{args.instance_id}/control"
+            action = "restart" if args.command in ("reopen", "restart") else args.command
+            result = request(args.data_dir, route, payload={"request_id": uuid.uuid4().hex,
+                             "app_session": runtime.get("app_session", ""), "action": action})
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
         route = {"health": "/v1/health", "instances": "/v1/instances", "schema": "/v1/openapi.json",
+                 "runtime": "/v1/runtime", "command": f"/v1/commands/{args.instance_id}",
                  "snapshot": f"/v1/instances/{args.instance_id}",
                  "actions": f"/v1/instances/{args.instance_id}/actions",
                  "doctor": f"/v1/instances/{args.instance_id}/diagnosis"}[args.command]

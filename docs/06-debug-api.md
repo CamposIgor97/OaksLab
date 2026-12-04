@@ -1,7 +1,7 @@
 # API local de diagnóstico
 
-A API v1 permite consultar OaksLab sem controlar a área de trabalho. É somente
-leitura e usa os relatórios de suporte em `data/measure/`. A cada requisição lê
+A API v1 permite consultar e recuperar OaksLab sem controlar a área de trabalho.
+As consultas usam os relatórios de suporte em `data/measure/`. A cada requisição lê
 o último arquivo completo, publicado atomicamente pelo bot a cada 5 segundos.
 O servidor HTTP não depende do loop de ações nem do navegador: se o bot travar,
 ele continua respondendo e informa que os dados ficaram antigos.
@@ -16,6 +16,11 @@ python -m core.debug_api instances
 python -m core.debug_api doctor conta1
 python -m core.debug_api snapshot conta1
 python -m core.debug_api actions conta1
+python -m core.debug_api runtime
+python -m core.debug_api pause conta1
+python -m core.debug_api resume conta1
+python -m core.debug_api reopen conta1
+python -m core.debug_api restart
 ```
 
 O app inicia a API automaticamente. Também é possível iniciar um servidor
@@ -55,9 +60,13 @@ Invoke-RestMethod "$($api.base_url)/v1/instances/conta1/diagnosis" -Headers $hea
 | `GET /v1/instances/{id}/actions` | Até 40 tentativas recentes e seus resultados |
 | `GET /v1/instances/{id}/diagnosis` | Bloqueios observados, última falha e esperas das tarefas |
 | `GET /v1/openapi.json` | Contrato OpenAPI 3.0.3 |
+| `GET /v1/runtime` | Sessão do app, PID, versão do código e heartbeat de 1 segundo |
+| `POST /v1/instances/{id}/control` | `pause`, `resume`, `start`, `stop` ou `restart` da conta |
+| `POST /v1/app/control` | `restart` do app, reabrindo apenas as contas que estavam abertas |
+| `GET /v1/commands/{command_id}` | Recibo persistente e resultado do comando |
 
 Todas as rotas exigem Bearer. Não há CORS. Requisições com `Origin`, Host inesperado,
-token errado, caminhos arbitrários e métodos de escrita são recusadas. O cliente
+token errado, caminhos arbitrários e escritas fora das duas rotas de controle são recusadas. O cliente
 ignora proxies do ambiente e não segue redirecionamentos. A API não serve config,
 logs brutos, perfis, cookies, armazenamento do navegador nem gravações de tráfego.
 As seções de suporte são explícitas e campos de credencial passam por redação.
@@ -90,8 +99,50 @@ está fechado. Campos novos ficam disponíveis depois de reiniciar o app atualiz
 `doctor` aponta evidências como `telemetry_stale`, `access_halted`, `action_slow`,
 `restock_budget_blocked`, `map_open` e `repeated_action_failure`. Mapa aberto pode
 ser uma navegação normal: consulte a ação pendente antes de concluir que travou.
-Essa primeira versão não pausa, retoma, compra, captura, fecha menus ou reinicia
-contas pela API. Não faz upload e não abre acesso de outra máquina.
+A API não envia pacotes arbitrários, não executa código nem aceita caminhos,
+seletores ou comandos de shell. Não faz upload e não abre acesso de outra máquina.
+
+## Recuperação sem desktop
+
+`pause` desliga novas ações e espera a ação em andamento terminar antes de concluir
+o recibo. `resume` retoma a configuração salva; não limpa um bloqueio de envio
+ambíguo. `reopen` fecha e reabre a conta com filas novas, usando o perfil já salvo.
+`start` e `stop` abrem e fecham a conta. O reinício completo (`restart`) fecha o
+app pelo fluxo assíncrono normal, carrega o código do disco e restaura somente as
+contas antes abertas, mantendo a pausa/configuração e o painel em foco.
+
+Uma chamada aceita retorna HTTP 202 e `command_id`; isso ainda não significa que
+o comando terminou. Consulte `python -m core.debug_api command ID` ou a rota do
+recibo até `completed`, `failed`, `expired` ou `interrupted`. Durante reinício,
+os estados são `restarting` e `resuming`; o resultado final informa o novo PID,
+`app_session`, `code_fingerprint` e o resultado de abertura de cada conta.
+Abrir o navegador não garante login: confirme `status=online` no snapshot.
+
+Corpo obrigatório de um POST:
+
+```json
+{
+  "request_id": "32 caracteres hexadecimais de um UUID novo",
+  "app_session": "valor obtido em GET /v1/runtime",
+  "action": "pause"
+}
+```
+
+Repita o mesmo `request_id` em caso de perda da resposta: o servidor devolve o
+recibo anterior sem executar novamente. Reutilizar o ID com outro conteúdo dá
+409. Comandos aguardam no máximo 30 segundos na fila, exigem heartbeat recente
+e a sessão esperada, e nunca são reaplicados em outro processo. Há no máximo
+16 comandos ativos. Resultados antigos são compactados, mas os IDs permanecem
+para impedir reexecução. `overdue=true` indica mais de 60 segundos sem progresso;
+nunca deve ser interpretado como sucesso nem como permissão para repetir.
+
+O processo Qt executa os controles na thread correta e usa o motor existente.
+Os recibos ficam em `data/control/commands.sqlite`, sem dados do navegador.
+Se a API pertence ao app, há uma breve interrupção durante o reinício: releia
+`data/debug-api.json` para obter a nova porta/token. O cliente Python já faz isso
+a cada chamada. Uma API independente continua respondendo durante a troca.
+App antigo precisa ser atualizado uma vez para receber esses controles. Login
+que exigir interação do titular continua sendo manual; não é um comando da API.
 
 ## Validação
 

@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import logging
+import argparse
 import sys
 import threading
 
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from app.control import AppControl
 from core import paths
 from core.config import AppConfig
 from core.debug_api import ensure_started
@@ -29,6 +31,9 @@ def setup_logging() -> None:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--resume-command")
+    args = parser.parse_args()
     setup_logging()
     cfg = AppConfig.load()
     cfg.save()  # cria data/config.json na primeira vez
@@ -50,6 +55,7 @@ def main() -> int:
     window.showMaximized()
     if cfg.load_problem:
         QMessageBox.warning(window, "Configuração", cfg.load_problem)
+    control = AppControl(window, cfg, runtime, resume_command=args.resume_command)
     debug_api = None
     try:
         debug_api = ensure_started()
@@ -59,8 +65,10 @@ def main() -> int:
     try:
         return app.exec()
     finally:
+        control.close()
         if debug_api is not None:
             debug_api.stop()
+        control.relaunch()
 
 
 if __name__ == "__main__":

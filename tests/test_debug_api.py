@@ -146,11 +146,13 @@ def test_startup_reuses_same_checkout_service_and_recovers_stale_descriptor(tmp_
         api.stop()
 
 
-def test_openapi_describes_authenticated_read_only_routes(tmp_path):
+def test_openapi_describes_authenticated_routes_and_bounded_controls(tmp_path):
     with service(tmp_path):
         schema = request(tmp_path, "/v1/openapi.json")
         assert schema["security"] == [{"localBearer": []}]
-        assert all(set(operations) == {"get"} for operations in schema["paths"].values())
+        writes = {path for path, operations in schema["paths"].items() if "post" in operations}
+        assert writes == {"/v1/app/control", "/v1/instances/{instance_id}/control"}
+        assert schema["paths"]["/v1/app/control"]["post"]["requestBody"]["content"]["application/json"]["schema"]["additionalProperties"] is False
 
 
 def test_no_discovery_file_produces_actionable_cli_error(tmp_path, capsys):

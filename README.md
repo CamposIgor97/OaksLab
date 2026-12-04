@@ -6,7 +6,9 @@ A API de diagnóstico permite investigar contas, capturas, reposição e falhas 
 controlar o desktop. Inicia com o app; `python -m core.debug_api serve` também a
 inicia separadamente. Use `python -m core.debug_api doctor conta1` para consultar
 os bloqueios ou `python -m core.debug_api snapshot conta1` para o relatório.
-É somente leitura, autenticada e restrita a localhost, com idade dos dados explícita.
+É autenticada e restrita a localhost, com idade dos dados explícita. Também permite
+`pause`, `resume`, `reopen` da conta e `restart` do app, com recibos consultáveis
+e proteção contra repetição de comandos.
 Rotas HTTP, token local, exemplos e limites: [guia da API](docs/06-debug-api.md).
 
 ## Reposição por objetivo e diagnóstico
